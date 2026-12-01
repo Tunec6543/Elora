@@ -1,0 +1,58 @@
+# Elora
+
+## About
+
+**Elora** is an experimental desktop file manager designed to explore a more visual and intuitive approach to working with files.
+
+The project focuses on combining the performance and reliability of Rust with a clean, modern graphical interface.
+
+Rather than treating file management as a collection of folders and paths, Elora explores a more visual way to interact with the file system.
+
+## Features
+
+- **Disk Overview** — visual representation of available storage devices.
+- **Storage Information** — detailed information about disk capacity, used space and free space.
+- **Visual Interface** — a clean and minimal interface with a focus on readability.
+- **Native Performance** — built with Rust for efficient resource usage.
+- **Adaptive Layout** — interface designed to accommodate different window sizes.
+
+## Tech Stack
+
+| Technology | Purpose                        |
+| ---------- | ------------------------------ |
+| Rust       | Core application logic         |
+| egui       | Graphical user interface       |
+| eframe     | Desktop application framework  |
+| sysinfo    | System and storage information |
+
+## Design Philosophy
+
+Elora follows a **Soft Minimalism** design direction.
+
+Its visual identity combines:
+
+- Clean layouts and generous spacing.
+- Soft surfaces, rounded corners and subtle shadows.
+- A restrained terracotta accent (`#BF4121`).
+- Clear visual hierarchy and readable information.
+
+The goal is to make technology feel approachable without sacrificing functionality.
+
+## Platform
+
+Currently, Elora targets:
+
+- Windows 10
+- Windows 11
+
+Other platforms are not currently supported.
+
+## Development
+
+Elora is currently an experimental project under active development.
+
+The interface and functionality may change as the project evolves. Some concepts and design decisions are still being explored.
+
+## License
+
+No license has been specified yet.
