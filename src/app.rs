@@ -4,21 +4,27 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::browser::Browser;
-use crate::disks::{DiskInfo, load_disks};
+use crate::disks::{DiskInfo, DiskStatisticsScanner, load_disks};
 use crate::files;
+use crate::i18n;
 use crate::nav::{NavRequest, Page, Place, default_places};
-use crate::theme::BACKGROUND;
+use crate::preferences::Preferences;
+use crate::theme::{self, BACKGROUND};
 use crate::ui::folder::{self, FolderAction};
 use crate::ui::home::{self, HomeAction};
 use crate::ui::{placeholder, settings, sidebar};
 
 pub struct EloraApp {
     disks: Vec<DiskInfo>,
+    disk_statistics: DiskStatisticsScanner,
     error: Option<String>,
     last_scan: Instant,
     page: Page,
     browser: Option<Browser>,
     places: Vec<Place>,
+    preferences: Preferences,
+    preferences_error: Option<String>,
+    page_transition_started: Instant,
 }
 
 impl EloraApp {
@@ -27,22 +33,41 @@ impl EloraApp {
             Ok(disks) => (disks, None),
             Err(error) => (Vec::new(), Some(error)),
         };
+        let (preferences, preferences_error) = match Preferences::load() {
+            Ok(preferences) => (preferences, None),
+            Err(error) => (Preferences::default(), Some(error.to_string())),
+        };
+        let mut disk_statistics = DiskStatisticsScanner::new();
+        disk_statistics.sync_disks(&disks, false);
 
         Self {
             disks,
+            disk_statistics,
             error,
             last_scan: Instant::now(),
             page: Page::Home,
             browser: None,
             places: default_places(),
+            preferences,
+            preferences_error,
+            page_transition_started: Instant::now(),
         }
     }
 
-    fn refresh_disks(&mut self) {
+    fn set_page(&mut self, page: Page) {
+        if self.page != page {
+            self.page = page;
+            self.page_transition_started = Instant::now();
+        }
+    }
+
+    fn refresh_disks(&mut self, refresh_file_statistics: bool) {
         self.last_scan = Instant::now();
 
         match load_disks() {
             Ok(disks) => {
+                self.disk_statistics
+                    .sync_disks(&disks, refresh_file_statistics);
                 self.disks = disks;
                 self.error = None;
             }
@@ -55,20 +80,28 @@ impl EloraApp {
     // Открывает папку: переходит в уже созданный Browser или создаёт новый.
     fn open_folder(&mut self, path: PathBuf, ctx: &egui::Context) {
         if !path.is_dir() {
-            self.error = Some(format!("Folder cannot be opened: {}", path.display()));
-            self.page = Page::Home;
+            self.error = Some(format!(
+                "{}: {}",
+                i18n::text(
+                    self.preferences.language,
+                    "Folder cannot be opened",
+                    "Не удалось открыть папку"
+                ),
+                path.display()
+            ));
+            self.set_page(Page::Home);
             return;
         }
         match &mut self.browser {
             Some(browser) => browser.navigate(path, ctx),
-            None => self.browser = Some(Browser::open(path, ctx)),
+            None => self.browser = Some(Browser::open(path, ctx, self.preferences.show_hidden)),
         }
-        self.page = Page::Folder;
+        self.set_page(Page::Folder);
     }
 
     fn apply_nav(&mut self, request: NavRequest, ctx: &egui::Context) {
         match request {
-            NavRequest::Page(page) => self.page = page,
+            NavRequest::Page(page) => self.set_page(page),
             NavRequest::Folder(path) => self.open_folder(path, ctx),
         }
     }
@@ -90,18 +123,30 @@ impl EloraApp {
                 },
                 FolderAction::Search(query) => browser.search_query = query,
                 FolderAction::NewFolder => {
-                    let result = files::create_folder(&browser.path).and_then(|path| {
-                        browser.selected = Some(path.clone());
-                        browser.name_editor = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
-                        browser.editing_name = true;
-                        Ok(path)
-                    });
+                    let folder_name =
+                        i18n::text(self.preferences.language, "New folder", "Новая папка");
+                    let result =
+                        files::create_folder(&browser.path, folder_name).and_then(|path| {
+                            browser.selected = Some(path.clone());
+                            browser.name_editor = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            browser.editing_name = true;
+                            Ok(path)
+                        });
                     match result {
-                        Ok(_) => browser.status = Some("Folder created".to_string()),
+                        Ok(_) => {
+                            browser.status = Some(
+                                i18n::text(
+                                    self.preferences.language,
+                                    "Folder created",
+                                    "Папка создана",
+                                )
+                                .to_string(),
+                            )
+                        }
                         Err(error) => browser.status = Some(error),
                     }
                     browser.refresh(ctx);
@@ -111,7 +156,14 @@ impl EloraApp {
                         match files::rename_path(&path, name.trim()) {
                             Ok(path) => {
                                 browser.selected = Some(path);
-                                browser.status = Some("Renamed".to_string());
+                                browser.status = Some(
+                                    i18n::text(
+                                        self.preferences.language,
+                                        "Renamed",
+                                        "Переименовано",
+                                    )
+                                    .to_string(),
+                                );
                             }
                             Err(error) => browser.status = Some(error),
                         }
@@ -134,7 +186,10 @@ impl EloraApp {
                         match files::delete_path(&path) {
                             Ok(_) => {
                                 browser.selected = None;
-                                browser.status = Some("Deleted".to_string());
+                                browser.status = Some(
+                                    i18n::text(self.preferences.language, "Deleted", "Удалено")
+                                        .to_string(),
+                                );
                             }
                             Err(error) => browser.status = Some(error),
                         }
@@ -144,13 +199,23 @@ impl EloraApp {
                 FolderAction::Copy => {
                     if let Some(path) = browser.selected.clone() {
                         browser.clipboard = Some(crate::browser::Clipboard::Copy(vec![path]));
-                        browser.status = Some("Copied".to_string());
+                        browser.status = Some(
+                            i18n::text(self.preferences.language, "Copied", "Скопировано")
+                                .to_string(),
+                        );
                     }
                 }
                 FolderAction::Cut => {
                     if let Some(path) = browser.selected.clone() {
                         browser.clipboard = Some(crate::browser::Clipboard::Cut(vec![path]));
-                        browser.status = Some("Ready to move".to_string());
+                        browser.status = Some(
+                            i18n::text(
+                                self.preferences.language,
+                                "Ready to move",
+                                "Готово к перемещению",
+                            )
+                            .to_string(),
+                        );
                     }
                 }
                 FolderAction::Paste => match browser.clipboard.clone() {
@@ -166,7 +231,16 @@ impl EloraApp {
                                 Err(current) => error = Some(current),
                             }
                         }
-                        browser.status = error.or_else(|| Some(format!("Pasted {copied} item(s)")));
+                        browser.status = error.or_else(|| {
+                            Some(format!(
+                                "{}: {copied}",
+                                i18n::text(
+                                    self.preferences.language,
+                                    "Pasted items",
+                                    "Вставлено элементов"
+                                )
+                            ))
+                        });
                         browser.refresh(ctx);
                     }
                     Some(crate::browser::Clipboard::Cut(paths)) => {
@@ -202,10 +276,28 @@ impl EloraApp {
                             }
                         }
                         browser.clipboard = None;
-                        browser.status = error.or_else(|| Some(format!("Moved {moved} item(s)")));
+                        browser.status = error.or_else(|| {
+                            Some(format!(
+                                "{}: {moved}",
+                                i18n::text(
+                                    self.preferences.language,
+                                    "Moved items",
+                                    "Перемещено элементов"
+                                )
+                            ))
+                        });
                         browser.refresh(ctx);
                     }
-                    None => browser.status = Some("Clipboard is empty".to_string()),
+                    None => {
+                        browser.status = Some(
+                            i18n::text(
+                                self.preferences.language,
+                                "Clipboard is empty",
+                                "Буфер обмена пуст",
+                            )
+                            .to_string(),
+                        )
+                    }
                 },
                 FolderAction::ClearStatus => browser.status = None,
                 FolderAction::FocusAddress => ctx.memory_mut(|memory| {
@@ -287,7 +379,7 @@ mod tests {
     #[test]
     fn folder_shortcuts_do_not_reenter_the_egui_input_lock() {
         let context = egui::Context::default();
-        let browser = Browser::open(std::env::temp_dir(), &context);
+        let browser = Browser::open(std::env::temp_dir(), &context, false);
 
         assert!(folder_shortcut(&context, &browser).is_none());
     }
@@ -297,7 +389,7 @@ impl eframe::App for EloraApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Периодическое обнаружение подключённых и отключённых накопителей.
         if self.last_scan.elapsed() >= Duration::from_secs(2) {
-            self.refresh_disks();
+            self.refresh_disks(false);
         }
         ui.ctx().request_repaint_after(Duration::from_secs(2));
 
@@ -305,10 +397,14 @@ impl eframe::App for EloraApp {
         if let Some(browser) = &mut self.browser {
             browser.poll();
         }
+        if self.disk_statistics.poll() {
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
 
         let mut nav: Option<NavRequest> = None;
         let mut home_action: Option<HomeAction> = None;
         let mut folder_action: Option<FolderAction> = None;
+        let mut updated_preferences: Option<Preferences> = None;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(22.0))
@@ -329,6 +425,7 @@ impl eframe::App for EloraApp {
                         &self.page,
                         current_folder,
                         &self.places,
+                        self.preferences.language,
                     );
 
                     ui.add_space(sidebar::gap(compact));
@@ -341,17 +438,43 @@ impl eframe::App for EloraApp {
                     ui.allocate_ui_with_layout(
                         egui::vec2(content_width, available_height),
                         egui::Layout::top_down(egui::Align::Min),
-                        |ui| match (&self.page, &self.browser) {
-                            (Page::Home, _) => {
-                                home_action = home::show(ui, &self.disks, self.error.as_deref());
+                        |ui| {
+                            let progress = (self.page_transition_started.elapsed().as_secs_f32()
+                                / theme::PAGE_MOTION)
+                                .clamp(0.0, 1.0);
+                            let eased_progress = 1.0 - (1.0 - progress).powi(2);
+                            if progress < 1.0 {
+                                ui.ctx().request_repaint_after(Duration::from_millis(16));
                             }
-                            (Page::Folder, Some(browser)) => {
-                                folder_action = folder::show(ui, browser);
+                            ui.add_space((1.0 - eased_progress) * 10.0);
+
+                            match (&self.page, &self.browser) {
+                                (Page::Home, _) => {
+                                    home_action = home::show(
+                                        ui,
+                                        &self.disks,
+                                        &self.disk_statistics,
+                                        self.error.as_deref(),
+                                        self.preferences.language,
+                                    );
+                                }
+                                (Page::Folder, Some(browser)) => {
+                                    folder_action =
+                                        folder::show(ui, browser, self.preferences.language);
+                                }
+                                (Page::Settings, _) => {
+                                    updated_preferences = settings::show(
+                                        ui,
+                                        self.preferences,
+                                        self.preferences_error.as_deref(),
+                                    );
+                                }
+                                (page, _) => placeholder::show(
+                                    ui,
+                                    page.localized_title(self.preferences.language),
+                                    self.preferences.language,
+                                ),
                             }
-                            (Page::Settings, _) => {
-                                settings::show(ui);
-                            }
-                            (page, _) => placeholder::show(ui, page.title()),
                         },
                     );
                 });
@@ -373,13 +496,28 @@ impl eframe::App for EloraApp {
         }
         if let Some(action) = home_action {
             match action {
-                HomeAction::RefreshDrives => self.refresh_disks(),
+                HomeAction::RefreshDrives => self.refresh_disks(true),
                 HomeAction::OpenFolder(path) => self.open_folder(path, &ctx),
             }
             changed = true;
         }
         if let Some(action) = folder_action {
             self.apply_folder_action(action, &ctx);
+            changed = true;
+        }
+
+        if let Some(preferences) = updated_preferences {
+            let show_hidden_changed = preferences.show_hidden != self.preferences.show_hidden;
+            self.preferences = preferences;
+            match self.preferences.save() {
+                Ok(()) => self.preferences_error = None,
+                Err(error) => self.preferences_error = Some(error.to_string()),
+            }
+            if show_hidden_changed {
+                if let Some(browser) = &mut self.browser {
+                    browser.set_show_hidden(self.preferences.show_hidden, &ctx);
+                }
+            }
             changed = true;
         }
 

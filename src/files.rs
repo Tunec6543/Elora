@@ -122,12 +122,12 @@ pub fn open_with_default_app(path: PathBuf) {
     });
 }
 
-pub fn create_folder(parent: &Path) -> Result<PathBuf, String> {
-    let mut name = "New folder".to_string();
+pub fn create_folder(parent: &Path, base_name: &str) -> Result<PathBuf, String> {
+    let mut name = base_name.to_string();
     let mut index = 1;
     let mut path = parent.join(&name);
     while path.exists() {
-        name = format!("New folder ({index})");
+        name = format!("{base_name} ({index})");
         path = parent.join(&name);
         index += 1;
     }
@@ -221,8 +221,8 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("elora_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir(&directory).unwrap();
-        let first = create_folder(&directory).unwrap();
-        let second = create_folder(&directory).unwrap();
+        let first = create_folder(&directory, "New folder").unwrap();
+        let second = create_folder(&directory, "New folder").unwrap();
         assert_ne!(first, second);
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -261,10 +261,8 @@ mod tests {
 
     #[test]
     fn filters_dotfiles_unless_hidden_files_are_enabled() {
-        let directory = std::env::temp_dir().join(format!(
-            "elora_hidden_test_{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("elora_hidden_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir(&directory).unwrap();
         std::fs::write(directory.join(".private"), "").unwrap();

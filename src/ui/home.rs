@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-use crate::disks::DiskInfo;
+use crate::disks::{DiskInfo, DiskStatisticsScanner};
 use crate::i18n::{self, Language};
-use crate::theme::{ACCENT, BACKGROUND, MUTED, TEXT, WHITE};
+use crate::theme::{self, ACCENT, BACKGROUND, CONTROL_RADIUS, MUTED, TEXT};
 use crate::ui::disk_card;
 use crate::ui::icons::{self, Icon};
 
@@ -18,6 +18,7 @@ pub enum HomeAction {
 pub fn show(
     ui: &mut egui::Ui,
     disks: &[DiskInfo],
+    disk_statistics: &DiskStatisticsScanner,
     error: Option<&str>,
     language: Language,
 ) -> Option<HomeAction> {
@@ -35,7 +36,7 @@ pub fn show(
         }
         ui.add_space(14.0);
 
-        if let Some(path) = drives_panel(ui, disks, error, language) {
+        if let Some(path) = drives_panel(ui, disks, disk_statistics, error, language) {
             action = Some(HomeAction::OpenFolder(path));
         }
     });
@@ -65,43 +66,39 @@ fn header(ui: &mut egui::Ui, language: Language) {
 
 // Last Opened — пока без фиктивных данных о файлах.
 fn last_opened(ui: &mut egui::Ui, language: Language) {
-    egui::Frame::new()
-        .fill(WHITE)
-        .corner_radius(18.0)
-        .inner_margin(18.0)
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+    theme::surface_frame(egui::Margin::same(18)).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(i18n::text(language, "Last Opened", "Недавно открыто"))
+                    .size(17.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    egui::RichText::new(i18n::text(language, "Last Opened", "Недавно открыто"))
-                        .size(17.0)
-                        .strong()
-                        .color(TEXT),
+                    egui::RichText::new(i18n::text(
+                        language,
+                        "Your recent files will appear here",
+                        "Здесь будут отображаться недавние файлы",
+                    ))
+                    .size(11.0)
+                    .color(MUTED),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(i18n::text(
-                            language,
-                            "Your recent files will appear here",
-                            "Здесь будут отображаться недавние файлы",
-                        ))
-                            .size(11.0)
-                            .color(MUTED),
-                    );
-                });
-            });
-            ui.add_space(14.0);
-            ui.horizontal_wrapped(|ui| {
-                for index in 0..6 {
-                    recent_slot(ui, index, language);
-                }
             });
         });
+        ui.add_space(14.0);
+        ui.horizontal_wrapped(|ui| {
+            for index in 0..6 {
+                recent_slot(ui, index, language);
+            }
+        });
+    });
 }
 
 fn recent_slot(ui: &mut egui::Ui, index: usize, language: Language) {
     egui::Frame::new()
         .fill(BACKGROUND)
-        .corner_radius(12.0)
+        .corner_radius(CONTROL_RADIUS)
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.set_min_size(egui::vec2(88.0, 76.0));
@@ -119,8 +116,8 @@ fn recent_slot(ui: &mut egui::Ui, index: usize, language: Language) {
                             i18n::text(language, "Slot", "Слот"),
                             index + 1
                         ))
-                            .size(10.0)
-                            .color(MUTED),
+                        .size(10.0)
+                        .color(MUTED),
                     );
                 },
             );
@@ -131,30 +128,26 @@ fn recent_slot(ui: &mut egui::Ui, index: usize, language: Language) {
 fn quick_access(ui: &mut egui::Ui, language: Language) -> bool {
     let mut refresh_clicked = false;
 
-    egui::Frame::new()
-        .fill(WHITE)
-        .corner_radius(15.0)
-        .inner_margin(egui::Margin::symmetric(16, 10))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(i18n::text(language, "QUICK ACCESS", "БЫСТРЫЙ ДОСТУП"))
-                        .size(10.0)
-                        .strong()
-                        .color(MUTED),
-                );
-                ui.add_space(12.0);
-                ui.label(egui::RichText::new(i18n::text(language, "Home", "Главная")).color(TEXT));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(i18n::text(language, "Refresh drives", "Обновить диски"))
-                        .clicked()
-                    {
-                        refresh_clicked = true;
-                    }
-                });
+    theme::surface_frame(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(i18n::text(language, "QUICK ACCESS", "БЫСТРЫЙ ДОСТУП"))
+                    .size(10.0)
+                    .strong()
+                    .color(MUTED),
+            );
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new(i18n::text(language, "Home", "Главная")).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(i18n::text(language, "Refresh drives", "Обновить диски"))
+                    .clicked()
+                {
+                    refresh_clicked = true;
+                }
             });
         });
+    });
 
     refresh_clicked
 }
@@ -163,78 +156,80 @@ fn quick_access(ui: &mut egui::Ui, language: Language) -> bool {
 fn drives_panel(
     ui: &mut egui::Ui,
     disks: &[DiskInfo],
+    disk_statistics: &DiskStatisticsScanner,
     error: Option<&str>,
     language: Language,
 ) -> Option<PathBuf> {
     let mut opened = None;
 
-    egui::Frame::new()
-        .fill(WHITE)
-        .corner_radius(18.0)
-        .inner_margin(20.0)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(i18n::text(language, "Your Drives", "Ваши диски"))
-                            .size(18.0)
-                            .strong()
-                            .color(TEXT),
-                    );
-                    ui.label(
-                        egui::RichText::new(i18n::text(
-                            language,
-                            "Storage overview and available space",
-                            "Обзор накопителей и свободного места",
-                        ))
-                            .size(11.0)
-                            .color(MUTED),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} {}",
-                            disks.len(),
-                            i18n::text(language, "volumes", "томов")
-                        ))
-                            .size(11.0)
-                            .color(MUTED),
-                    );
-                });
-            });
-            ui.add_space(18.0);
-
-            if let Some(error) = error {
-                ui.colored_label(
-                    ACCENT,
-                    format!(
-                        "{}: {error}",
-                        i18n::text(language, "Drive scan failed", "Ошибка сканирования дисков")
-                    ),
+    theme::surface_frame(egui::Margin::same(20)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(i18n::text(language, "Your Drives", "Ваши диски"))
+                        .size(18.0)
+                        .strong()
+                        .color(TEXT),
                 );
-                ui.add_space(8.0);
-            }
-
-            if disks.is_empty() && error.is_none() {
                 ui.label(
                     egui::RichText::new(i18n::text(
                         language,
-                        "No drives found.",
-                        "Накопители не обнаружены.",
+                        "Storage overview and available space",
+                        "Обзор накопителей и свободного места",
                     ))
+                    .size(11.0)
                     .color(MUTED),
                 );
-            } else {
-                opened = disk_grid(ui, disks, language);
-            }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {}",
+                        disks.len(),
+                        i18n::text(language, "volumes", "томов")
+                    ))
+                    .size(11.0)
+                    .color(MUTED),
+                );
+            });
         });
+        ui.add_space(18.0);
+
+        if let Some(error) = error {
+            ui.colored_label(
+                ACCENT,
+                format!(
+                    "{}: {error}",
+                    i18n::text(language, "Drive scan failed", "Ошибка сканирования дисков")
+                ),
+            );
+            ui.add_space(8.0);
+        }
+
+        if disks.is_empty() && error.is_none() {
+            ui.label(
+                egui::RichText::new(i18n::text(
+                    language,
+                    "No drives found.",
+                    "Накопители не обнаружены.",
+                ))
+                .color(MUTED),
+            );
+        } else {
+            opened = disk_grid(ui, disks, disk_statistics, language);
+        }
+    });
 
     opened
 }
 
 // Сетка карточек: число колонок зависит от доступной ширины.
-fn disk_grid(ui: &mut egui::Ui, disks: &[DiskInfo], language: Language) -> Option<PathBuf> {
+fn disk_grid(
+    ui: &mut egui::Ui,
+    disks: &[DiskInfo],
+    disk_statistics: &DiskStatisticsScanner,
+    language: Language,
+) -> Option<PathBuf> {
     let mut opened = None;
 
     let spacing = 16.0;
@@ -255,7 +250,7 @@ fn disk_grid(ui: &mut egui::Ui, disks: &[DiskInfo], language: Language) -> Optio
         .spacing(egui::vec2(spacing, spacing))
         .show(ui, |ui| {
             for (index, disk) in disks.iter().enumerate() {
-                if disk_card::show(ui, disk, card_width, language) {
+                if disk_card::show(ui, disk, disk_statistics, card_width, language) {
                     opened = Some(PathBuf::from(&disk.mount_point));
                 }
                 if (index + 1) % columns == 0 {

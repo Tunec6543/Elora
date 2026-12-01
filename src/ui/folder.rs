@@ -5,13 +5,16 @@ use eframe::egui::{self, Align2, FontId, Rect, Sense, pos2, vec2};
 use crate::browser::{Browser, LoadState};
 use crate::files::{FileEntry, SortKey};
 use crate::format::{format_modified, format_size};
-use crate::theme::{ACCENT, ACCENT_SOFT, BACKGROUND, MUTED, TEXT, WHITE};
+use crate::i18n::{self, Language};
+use crate::theme::{
+    self, ACCENT, ACCENT_SOFT, BACKGROUND, BORDER, HOVER, MUTED, PAGE_MOTION, SHORT_MOTION, TEXT,
+    WHITE,
+};
 use crate::ui::icons::{self, Icon};
 
-const ROW_HEIGHT: f32 = 32.0;
-const SIZE_COLUMN: f32 = 90.0;
-const DATE_COLUMN: f32 = 150.0;
-const ROW_PADDING: f32 = 12.0;
+const CARD_HEIGHT: f32 = 94.0;
+const CARD_GAP: f32 = 12.0;
+const MIN_CARD_WIDTH: f32 = 220.0;
 
 /// Действия, которые страница папки запрашивает у приложения.
 pub enum FolderAction {
@@ -38,59 +41,91 @@ pub enum FolderAction {
 }
 
 /// Страница с содержимым папки.
-pub fn show(ui: &mut egui::Ui, browser: &Browser) -> Option<FolderAction> {
+pub fn show(ui: &mut egui::Ui, browser: &Browser, language: Language) -> Option<FolderAction> {
     let mut action = None;
 
-    toolbar(ui, browser, &mut action);
+    toolbar(ui, browser, language, &mut action);
     ui.add_space(14.0);
 
-    let frame = egui::Frame::new()
-        .fill(WHITE)
-        .corner_radius(18.0)
-        .inner_margin(20.0)
-        .show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
+    let frame = theme::surface_frame(egui::Margin::same(20)).show(ui, |ui| {
+        ui.set_min_size(ui.available_size());
 
-            match &browser.state {
-                LoadState::Loading(_) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(egui::RichText::new("Загрузка…").color(MUTED));
-                    });
-                }
-                LoadState::Failed(error) => {
-                    ui.colored_label(ACCENT, format!("Не удалось открыть папку: {error}"));
-                }
-                LoadState::Ready(entries) => {
-                    let query = browser.search_query.to_lowercase();
-                    let visible_count = if query.is_empty() {
-                        entries.len()
-                    } else {
-                        entries
-                            .iter()
-                            .filter(|entry| entry.name.to_lowercase().contains(&query))
-                            .count()
-                    };
-                    if entries.is_empty() {
-                        ui.label(egui::RichText::new("Папка пуста.").color(MUTED));
-                    } else if visible_count == 0 {
-                        ui.label(egui::RichText::new("Ничего не найдено.").color(MUTED));
-                    } else {
-                        file_list(ui, browser, entries, &mut action);
-                    }
+        match &browser.state {
+            LoadState::Loading(_) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new(i18n::text(language, "Loading…", "Загрузка…"))
+                            .color(MUTED),
+                    );
+                });
+            }
+            LoadState::Failed(error) => {
+                ui.colored_label(
+                    ACCENT,
+                    format!(
+                        "{}: {error}",
+                        i18n::text(
+                            language,
+                            "Could not open folder",
+                            "Не удалось открыть папку"
+                        )
+                    ),
+                );
+            }
+            LoadState::Ready(entries) => {
+                let query = browser.search_query.to_lowercase();
+                let visible_count = if query.is_empty() {
+                    entries.len()
+                } else {
+                    entries
+                        .iter()
+                        .filter(|entry| entry.name.to_lowercase().contains(&query))
+                        .count()
+                };
+                if entries.is_empty() {
+                    ui.label(
+                        egui::RichText::new(i18n::text(
+                            language,
+                            "Folder is empty.",
+                            "Папка пуста.",
+                        ))
+                        .color(MUTED),
+                    );
+                } else if visible_count == 0 {
+                    ui.label(
+                        egui::RichText::new(i18n::text(
+                            language,
+                            "No matches found.",
+                            "Ничего не найдено.",
+                        ))
+                        .color(MUTED),
+                    );
+                } else {
+                    file_list(ui, browser, entries, language, &mut action);
                 }
             }
-        });
+        }
+    });
     frame.response.context_menu(|ui| {
-        if ui.button("New folder").clicked() {
+        if ui
+            .button(i18n::text(language, "New folder", "Создать папку"))
+            .clicked()
+        {
             action = Some(FolderAction::NewFolder);
             ui.close();
         }
-        if ui.button("Paste").clicked() {
+        if ui
+            .button(i18n::text(language, "Paste", "Вставить"))
+            .clicked()
+        {
             action = Some(FolderAction::Paste);
             ui.close();
         }
-        if ui.button("Refresh").clicked() {
+        if ui
+            .button(i18n::text(language, "Refresh", "Обновить"))
+            .clicked()
+        {
             action = Some(FolderAction::Refresh);
             ui.close();
         }
@@ -100,33 +135,50 @@ pub fn show(ui: &mut egui::Ui, browser: &Browser) -> Option<FolderAction> {
 }
 
 // Панель с кнопками навигации и текущим путём.
-fn toolbar(ui: &mut egui::Ui, browser: &Browser, action: &mut Option<FolderAction>) {
+fn toolbar(
+    ui: &mut egui::Ui,
+    browser: &Browser,
+    language: Language,
+    action: &mut Option<FolderAction>,
+) {
     let mut address = browser.address.clone();
     let mut search = browser.search_query.clone();
-    egui::Frame::new()
-        .fill(WHITE)
-        .corner_radius(15.0)
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+    theme::surface_frame(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                if icon_button(ui, Icon::ArrowLeft, browser.can_go_back(), "Назад") {
+                if icon_button(
+                    ui,
+                    Icon::ArrowLeft,
+                    browser.can_go_back(),
+                    i18n::text(language, "Back", "Назад"),
+                ) {
                     *action = Some(FolderAction::Back);
                 }
-                if icon_button(ui, Icon::ArrowRight, browser.can_go_forward(), "Вперёд") {
+                if icon_button(
+                    ui,
+                    Icon::ArrowRight,
+                    browser.can_go_forward(),
+                    i18n::text(language, "Forward", "Вперёд"),
+                ) {
                     *action = Some(FolderAction::Forward);
                 }
-                if icon_button(ui, Icon::ArrowUp, browser.can_go_up(), "Наверх") {
+                if icon_button(
+                    ui,
+                    Icon::ArrowUp,
+                    browser.can_go_up(),
+                    i18n::text(language, "Up", "Наверх"),
+                ) {
                     *action = Some(FolderAction::Up);
                 }
 
                 ui.add_space(8.0);
-                let address_width = (ui.available_width() - 330.0).clamp(180.0, 520.0);
+                let address_width = ui.available_width().max(80.0);
                 let address_response = ui.add_sized(
                     [address_width, 30.0],
                     egui::TextEdit::singleline(&mut address)
                         .id(egui::Id::unique("folder_address"))
-                        .hint_text("Folder path"),
+                        .hint_text(i18n::text(language, "Folder path", "Путь к папке")),
                 );
                 if matches!(action, Some(FolderAction::FocusAddress)) {
                     address_response.request_focus();
@@ -136,35 +188,62 @@ fn toolbar(ui: &mut egui::Ui, browser: &Browser, action: &mut Option<FolderActio
                 {
                     *action = Some(FolderAction::Address(address.clone()));
                 }
+            });
 
-                if ui.button("New").on_hover_text("Create folder").clicked() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(i18n::text(language, "New", "Создать"))
+                    .on_hover_text(i18n::text(language, "Create folder", "Создать папку"))
+                    .clicked()
+                {
                     *action = Some(FolderAction::NewFolder);
                 }
-                if ui.button("Rename").clicked() {
+                if ui
+                    .button(i18n::text(language, "Rename", "Переименовать"))
+                    .clicked()
+                {
                     *action = Some(FolderAction::BeginRename);
                 }
-                if ui.button("Delete").clicked() {
+                if ui
+                    .button(i18n::text(language, "Delete", "Удалить"))
+                    .clicked()
+                {
                     *action = Some(FolderAction::Delete);
                 }
-                if ui.button("Copy").clicked() {
+                if ui
+                    .button(i18n::text(language, "Copy", "Копировать"))
+                    .clicked()
+                {
                     *action = Some(FolderAction::Copy);
                 }
-                if ui.button("Cut").clicked() {
+                if ui.button(i18n::text(language, "Cut", "Вырезать")).clicked() {
                     *action = Some(FolderAction::Cut);
                 }
-                if ui.button("Paste").clicked() {
+                if ui
+                    .button(i18n::text(language, "Paste", "Вставить"))
+                    .clicked()
+                {
                     *action = Some(FolderAction::Paste);
                 }
-                if ui.button("Refresh").clicked() {
+                if ui
+                    .button(i18n::text(language, "Refresh", "Обновить"))
+                    .clicked()
+                {
                     *action = Some(FolderAction::Refresh);
                 }
             });
+
             ui.add_space(6.0);
             let search_response = ui.add_sized(
                 [ui.available_width(), 28.0],
                 egui::TextEdit::singleline(&mut search)
                     .id(egui::Id::unique("folder_search"))
-                    .hint_text("Search current folder"),
+                    .hint_text(i18n::text(
+                        language,
+                        "Search current folder",
+                        "Поиск в текущей папке",
+                    )),
             );
             if matches!(action, Some(FolderAction::FocusSearch)) {
                 search_response.request_focus();
@@ -173,18 +252,22 @@ fn toolbar(ui: &mut egui::Ui, browser: &Browser, action: &mut Option<FolderActio
                 *action = Some(FolderAction::Search(search));
             }
         });
+    });
 
     if let Some(status) = &browser.status {
         ui.add_space(6.0);
         egui::Frame::new()
             .fill(ACCENT_SOFT)
-            .corner_radius(8.0)
+            .corner_radius(theme::CONTROL_RADIUS)
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(status);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Dismiss").clicked() {
+                        if ui
+                            .small_button(i18n::text(language, "Dismiss", "Закрыть"))
+                            .clicked()
+                        {
                             *action = Some(FolderAction::ClearStatus);
                         }
                     });
@@ -202,8 +285,17 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, tooltip: &str) -> b
     };
     let (rect, response) = ui.allocate_exact_size(vec2(30.0, 30.0), sense);
 
-    if enabled && response.hovered() {
-        ui.painter().rect_filled(rect, 8.0, BACKGROUND);
+    let hover_amount = ui.ctx().animate_bool_with_time(
+        response.id.with("icon_button_hover"),
+        enabled && response.hovered(),
+        SHORT_MOTION,
+    );
+    if hover_amount > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            theme::CONTROL_RADIUS,
+            WHITE.lerp_to_gamma(HOVER, hover_amount),
+        );
     }
 
     let color = if enabled {
@@ -231,15 +323,16 @@ fn file_list(
     ui: &mut egui::Ui,
     browser: &Browser,
     entries: &[FileEntry],
+    language: Language,
     action: &mut Option<FolderAction>,
 ) {
-    column_header(ui, browser, action);
-    ui.add_space(6.0);
+    sort_controls(ui, browser, language, action);
+    ui.add_space(8.0);
 
     if browser.editing_name {
         let mut name = browser.name_editor.clone();
         ui.horizontal(|ui| {
-            ui.label("Name:");
+            ui.label(i18n::text(language, "Name:", "Имя:"));
             let response = ui.add_sized(
                 [ui.available_width() - 90.0, 28.0],
                 egui::TextEdit::singleline(&mut name).id_source("rename_name"),
@@ -247,7 +340,10 @@ fn file_list(
             if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 *action = Some(FolderAction::Rename(name.clone()));
             }
-            if ui.button("Apply").clicked() {
+            if ui
+                .button(i18n::text(language, "Apply", "Применить"))
+                .clicked()
+            {
                 *action = Some(FolderAction::Rename(name));
             }
         });
@@ -267,159 +363,164 @@ fn file_list(
         })
         .collect();
 
+    let grid_width = ui.available_width().max(1.0);
+    let columns = (((grid_width + CARD_GAP) / (MIN_CARD_WIDTH + CARD_GAP)).floor() as usize).max(1);
+    let card_width = ((grid_width - CARD_GAP * (columns - 1) as f32) / columns as f32).max(1.0);
+    let row_count = visible.len().div_ceil(columns);
+
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
-            for visible_index in range {
-                let index = visible[visible_index];
-                let entry = &entries[index];
-                let selected = browser.selected.as_ref() == Some(&entry.path);
-                file_row(ui, entry, selected, action);
+        .show_rows(
+            ui,
+            CARD_HEIGHT + ui.spacing().item_spacing.y,
+            row_count,
+            |ui, range| {
+                for row in range {
+                    ui.horizontal(|ui| {
+                        for column in 0..columns {
+                            let visible_index = row * columns + column;
+                            if let Some(&index) = visible.get(visible_index) {
+                                let entry = &entries[index];
+                                let selected = browser.selected.as_ref() == Some(&entry.path);
+                                file_card(ui, entry, selected, card_width, language, action);
+                            }
+                            if column + 1 < columns {
+                                ui.add_space(CARD_GAP);
+                            }
+                        }
+                    });
+                }
+            },
+        );
+}
+
+fn sort_controls(
+    ui: &mut egui::Ui,
+    browser: &Browser,
+    language: Language,
+    action: &mut Option<FolderAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        for (key, title) in [
+            (SortKey::Name, i18n::text(language, "NAME", "ИМЯ")),
+            (
+                SortKey::Modified,
+                i18n::text(language, "MODIFIED", "ИЗМЕНЕНО"),
+            ),
+            (SortKey::Size, i18n::text(language, "SIZE", "РАЗМЕР")),
+        ] {
+            let active = browser.sort_key == key;
+            let arrow = if browser.ascending { "↑" } else { "↓" };
+            let label = if active {
+                format!("{title} {arrow}")
+            } else {
+                title.to_string()
+            };
+            if ui.selectable_label(active, label).clicked() {
+                *action = Some(FolderAction::Sort(key));
             }
-        });
-}
-
-// Позиции колонок внутри строки: начало имени, правая граница имени,
-// начало даты и правый край размера.
-fn columns(rect: Rect) -> (f32, f32, f32, f32) {
-    let size_right = rect.right() - ROW_PADDING;
-    let date_left = size_right - SIZE_COLUMN - DATE_COLUMN;
-    let name_left = rect.left() + 38.0;
-    let name_right = date_left - ROW_PADDING;
-    (name_left, name_right, date_left, size_right)
-}
-
-// Заголовки колонок. Клик по заголовку сортирует список.
-fn column_header(ui: &mut egui::Ui, browser: &Browser, action: &mut Option<FolderAction>) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-    let (name_left, name_right, date_left, size_right) = columns(rect);
-
-    let cells = [
-        (
-            SortKey::Name,
-            "ИМЯ",
-            Align2::LEFT_CENTER,
-            pos2(name_left, rect.center().y),
-            Rect::from_min_max(pos2(name_left, rect.top()), pos2(name_right, rect.bottom())),
-        ),
-        (
-            SortKey::Modified,
-            "ИЗМЕНЕНО",
-            Align2::LEFT_CENTER,
-            pos2(date_left, rect.center().y),
-            Rect::from_min_max(
-                pos2(date_left, rect.top()),
-                pos2(date_left + DATE_COLUMN - ROW_PADDING, rect.bottom()),
-            ),
-        ),
-        (
-            SortKey::Size,
-            "РАЗМЕР",
-            Align2::RIGHT_CENTER,
-            pos2(size_right, rect.center().y),
-            Rect::from_min_max(
-                pos2(size_right - SIZE_COLUMN, rect.top()),
-                pos2(size_right, rect.bottom()),
-            ),
-        ),
-    ];
-
-    for (key, title, anchor, position, hit_rect) in cells {
-        let response = ui
-            .interact(
-                hit_rect,
-                ui.make_persistent_id(("sort_column", title)),
-                Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if response.clicked() {
-            *action = Some(FolderAction::Sort(key));
         }
-
-        let active = browser.sort_key == key;
-        let color = if active { ACCENT } else { MUTED };
-        let painter = ui.painter();
-        let text_rect = painter.text(position, anchor, title, FontId::proportional(11.0), color);
-
-        if active {
-            // Небольшая стрелка-галочка рядом с названием колонки
-            let x = if anchor == Align2::RIGHT_CENTER {
-                text_rect.left() - 10.0
-            } else {
-                text_rect.right() + 10.0
-            };
-            let y = rect.center().y;
-            // Вверх-острый угол «^» для сортировки по возрастанию, «v» — по убыванию
-            let (top, bottom) = if browser.ascending {
-                (2.0, -2.0)
-            } else {
-                (-2.0, 2.0)
-            };
-            let stroke = egui::Stroke::new(1.5, ACCENT);
-            painter.line_segment([pos2(x - 4.0, y - bottom), pos2(x, y - top)], stroke);
-            painter.line_segment([pos2(x, y - top), pos2(x + 4.0, y - bottom)], stroke);
-        }
-    }
+    });
 }
 
-fn file_row(
+fn file_card(
     ui: &mut egui::Ui,
     entry: &FileEntry,
     selected: bool,
+    card_width: f32,
+    language: Language,
     action: &mut Option<FolderAction>,
 ) {
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-    let (name_left, name_right, date_left, size_right) = columns(rect);
+    let (rect, response) = ui.allocate_exact_size(vec2(card_width, CARD_HEIGHT), Sense::click());
     let painter = ui.painter();
-    let font = FontId::proportional(13.0);
+    let hover_amount = ui.ctx().animate_bool_with_time(
+        ui.make_persistent_id(("file_card_hover", entry.path.as_path())),
+        response.hovered(),
+        SHORT_MOTION,
+    );
+    let selected_amount = ui.ctx().animate_bool_with_time(
+        ui.make_persistent_id(("file_card_selected", entry.path.as_path())),
+        selected,
+        SHORT_MOTION,
+    );
+    let entrance = ui.ctx().animate_value_with_time(
+        ui.make_persistent_id(("file_card_entrance", entry.path.as_path())),
+        1.0,
+        PAGE_MOTION,
+    );
+    let card_rect = rect.translate(vec2(0.0, (1.0 - entrance) * 7.0 - hover_amount * 2.0));
+    let fill = WHITE
+        .lerp_to_gamma(HOVER, hover_amount)
+        .lerp_to_gamma(ACCENT_SOFT, selected_amount);
+    let border = BORDER.lerp_to_gamma(ACCENT, hover_amount.max(selected_amount));
+    painter.rect_filled(card_rect, theme::CONTROL_RADIUS + 2.0, fill);
+    painter.rect_stroke(
+        card_rect,
+        theme::CONTROL_RADIUS + 2.0,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
 
-    if selected {
-        painter.rect_filled(rect, 8.0, ACCENT_SOFT);
-    } else if response.hovered() {
-        painter.rect_filled(rect, 8.0, BACKGROUND);
-    }
-
-    // Иконка
     let (icon, icon_color) = if entry.is_dir {
         (Icon::Folder, ACCENT)
     } else {
         (Icon::File, MUTED)
     };
-    let icon_rect =
-        Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(18.0, 18.0));
-    icons::paint(painter, icon_rect, icon, icon_color);
+    let icon_tile = Rect::from_min_size(
+        pos2(card_rect.left() + 14.0, card_rect.top() + 14.0),
+        vec2(38.0, 38.0),
+    );
+    painter.rect_filled(
+        icon_tile,
+        theme::CONTROL_RADIUS,
+        ACCENT_SOFT.lerp_to_gamma(BACKGROUND, if entry.is_dir { 0.0 } else { 1.0 }),
+    );
+    icons::paint(
+        painter,
+        Rect::from_center_size(icon_tile.center(), vec2(20.0, 20.0)),
+        icon,
+        icon_color,
+    );
 
-    // Имя обрезается по границе колонки
-    let name_clip =
-        Rect::from_min_max(pos2(name_left, rect.top()), pos2(name_right, rect.bottom()));
+    let name_left = icon_tile.right() + 12.0;
+    let name_right = card_rect.right() - 12.0;
+    let name_clip = Rect::from_min_max(
+        pos2(name_left, card_rect.top() + 12.0),
+        pos2(name_right.max(name_left), card_rect.top() + 54.0),
+    );
     painter.with_clip_rect(name_clip).text(
-        pos2(name_left, rect.center().y),
+        pos2(name_left, card_rect.top() + 20.0),
         Align2::LEFT_CENTER,
         &entry.name,
-        font.clone(),
+        FontId::proportional(13.0),
         TEXT,
     );
 
-    // Дата и размер
-    painter.text(
-        pos2(date_left, rect.center().y),
+    let metadata_clip = Rect::from_min_max(
+        pos2(card_rect.left() + 14.0, card_rect.top() + 58.0),
+        pos2(card_rect.right() - 14.0, card_rect.bottom() - 8.0),
+    );
+    let metadata_painter = painter.with_clip_rect(metadata_clip);
+    metadata_painter.text(
+        pos2(card_rect.left() + 14.0, card_rect.bottom() - 17.0),
         Align2::LEFT_CENTER,
         format_modified(entry.modified),
-        font.clone(),
+        FontId::proportional(11.0),
         MUTED,
     );
     if !entry.is_dir {
-        painter.text(
-            pos2(size_right, rect.center().y),
+        metadata_painter.text(
+            pos2(card_rect.right() - 14.0, card_rect.bottom() - 17.0),
             Align2::RIGHT_CENTER,
             format_size(entry.size),
-            font,
+            FontId::proportional(11.0),
             MUTED,
         );
     }
 
-    // Одинарный щелчок выделяет, двойной открывает папку или файл
+    let response = response
+        .on_hover_text(entry.path.display().to_string())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.double_clicked() {
         *action = Some(if entry.is_dir {
             FolderAction::Navigate(entry.path.clone())
@@ -434,33 +535,42 @@ fn file_row(
 
     response.context_menu(|ui| {
         if entry.is_dir {
-            if ui.button("Open").clicked() {
+            if ui.button(i18n::text(language, "Open", "Открыть")).clicked() {
                 *action = Some(FolderAction::Navigate(entry.path.clone()));
                 ui.close();
             }
-        } else if ui.button("Open").clicked() {
+        } else if ui.button(i18n::text(language, "Open", "Открыть")).clicked() {
             *action = Some(FolderAction::Open(entry.path.clone()));
             ui.close();
         }
 
         ui.separator();
 
-        if ui.button("Cut").clicked() {
+        if ui.button(i18n::text(language, "Cut", "Вырезать")).clicked() {
             *action = Some(FolderAction::Cut);
             ui.close();
         }
-        if ui.button("Copy").clicked() {
+        if ui
+            .button(i18n::text(language, "Copy", "Копировать"))
+            .clicked()
+        {
             *action = Some(FolderAction::Copy);
             ui.close();
         }
-        if ui.button("Rename").clicked() {
+        if ui
+            .button(i18n::text(language, "Rename", "Переименовать"))
+            .clicked()
+        {
             *action = Some(FolderAction::BeginRename);
             ui.close();
         }
 
         ui.separator();
 
-        if ui.button("Delete").clicked() {
+        if ui
+            .button(i18n::text(language, "Delete", "Удалить"))
+            .clicked()
+        {
             *action = Some(FolderAction::Delete);
             ui.close();
         }

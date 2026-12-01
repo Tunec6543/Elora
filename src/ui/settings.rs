@@ -1,70 +1,154 @@
 use eframe::egui;
 
-use crate::theme::{ACCENT_SOFT, MUTED, TEXT, WHITE};
+use crate::i18n::{self, Language};
+use crate::preferences::Preferences;
+use crate::theme::{self, ACCENT_SOFT, MUTED, TEXT};
 
-pub fn show(ui: &mut egui::Ui) {
+pub fn show(
+    ui: &mut egui::Ui,
+    preferences: Preferences,
+    save_error: Option<&str>,
+) -> Option<Preferences> {
+    let mut updated = preferences;
     egui::ScrollArea::vertical().show(ui, |ui| {
-        egui::Frame::new()
-            .fill(WHITE)
-            .corner_radius(18.0)
-            .inner_margin(20.0)
+        theme::surface_frame(egui::Margin::same(20))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(egui::RichText::new("Settings").size(18.0).strong().color(TEXT));
+                ui.label(
+                    egui::RichText::new(i18n::text(
+                        preferences.language,
+                        "Settings",
+                        "Настройки",
+                    ))
+                    .size(18.0)
+                    .strong()
+                    .color(TEXT),
+                );
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(
-                        "Configure Elora and use these shortcuts while browsing folders.",
-                    )
+                    egui::RichText::new(i18n::text(
+                        preferences.language,
+                        "Customize Elora's behavior and language.",
+                        "Настройте язык и параметры Elora.",
+                    ))
                     .color(MUTED),
                 );
 
-                ui.add_space(18.0);
+                ui.add_space(20.0);
                 ui.label(
-                    egui::RichText::new("KEYBOARD SHORTCUTS")
-                        .size(11.0)
-                        .strong()
-                        .color(MUTED),
+                    egui::RichText::new(i18n::text(
+                        preferences.language,
+                        "PREFERENCES",
+                        "ПАРАМЕТРЫ",
+                    ))
+                    .size(11.0)
+                    .strong()
+                    .color(MUTED),
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(i18n::text(preferences.language, "Language", "Язык"));
+                    egui::ComboBox::from_id_salt("app_language")
+                        .selected_text(match updated.language {
+                            Language::English => "English",
+                            Language::Russian => "Русский",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut updated.language,
+                                Language::English,
+                                "English",
+                            );
+                            ui.selectable_value(
+                                &mut updated.language,
+                                Language::Russian,
+                                "Русский",
+                            );
+                        });
+                });
+
+                ui.checkbox(
+                    &mut updated.show_hidden,
+                    i18n::text(preferences.language, "Show hidden files", "Показывать скрытые файлы"),
+                );
+
+                if let Some(error) = save_error {
+                    ui.add_space(6.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(180, 45, 35),
+                        format!(
+                            "{}: {error}",
+                            i18n::text(
+                                preferences.language,
+                                "Could not save settings",
+                                "Не удалось сохранить настройки"
+                            )
+                        ),
+                    );
+                }
+
+                ui.add_space(22.0);
+                ui.label(
+                    egui::RichText::new(i18n::text(
+                        preferences.language,
+                        "KEYBOARD SHORTCUTS",
+                        "СОЧЕТАНИЯ КЛАВИШ",
+                    ))
+                    .size(11.0)
+                    .strong()
+                    .color(MUTED),
                 );
                 ui.add_space(10.0);
 
-                shortcut(ui, "Enter", "Open the selected folder or file");
-                shortcut(ui, "Backspace / Alt+Left", "Go back");
-                shortcut(ui, "Alt+Right", "Go forward");
-                shortcut(ui, "Alt+Up", "Go to the parent folder");
-                shortcut(ui, "Ctrl+N", "Create a new folder");
-                shortcut(ui, "Ctrl+C", "Copy the selected item");
-                shortcut(ui, "Ctrl+X", "Cut the selected item");
-                shortcut(ui, "Ctrl+V", "Paste into the current folder");
-                shortcut(ui, "F2", "Rename the selected item");
-                shortcut(ui, "Delete", "Delete the selected item");
-                shortcut(ui, "F5", "Refresh the current folder");
-                shortcut(ui, "Ctrl+L", "Focus the folder address bar");
-                shortcut(ui, "Ctrl+F", "Focus folder search");
+                shortcut(ui, preferences.language, "Enter", "Open the selected folder or file", "Открыть выбранную папку или файл");
+                shortcut(ui, preferences.language, "Backspace / Alt+Left", "Go back", "Назад");
+                shortcut(ui, preferences.language, "Alt+Right", "Go forward", "Вперёд");
+                shortcut(ui, preferences.language, "Alt+Up", "Go to the parent folder", "Перейти в родительскую папку");
+                shortcut(ui, preferences.language, "Ctrl+N", "Create a new folder", "Создать папку");
+                shortcut(ui, preferences.language, "Ctrl+C", "Copy the selected item", "Копировать выбранный элемент");
+                shortcut(ui, preferences.language, "Ctrl+X", "Cut the selected item", "Вырезать выбранный элемент");
+                shortcut(ui, preferences.language, "Ctrl+V", "Paste into the current folder", "Вставить в текущую папку");
+                shortcut(ui, preferences.language, "F2", "Rename the selected item", "Переименовать выбранный элемент");
+                shortcut(ui, preferences.language, "Delete", "Delete the selected item", "Удалить выбранный элемент");
+                shortcut(ui, preferences.language, "F5", "Refresh the current folder", "Обновить текущую папку");
+                shortcut(ui, preferences.language, "Ctrl+L", "Focus the folder address bar", "Перейти к строке пути");
+                shortcut(ui, preferences.language, "Ctrl+F", "Focus folder search", "Перейти к поиску");
 
                 ui.add_space(14.0);
                 egui::Frame::new()
                     .fill(ACCENT_SOFT)
-                    .corner_radius(10.0)
+                    .corner_radius(theme::CONTROL_RADIUS)
                     .inner_margin(12.0)
                     .show(ui, |ui| {
                         ui.label(
-                            egui::RichText::new(
-                                "Tip: Click an item once to select it, double-click to open it, and right-click for the context menu.",
-                            )
+                            egui::RichText::new(i18n::text(
+                                preferences.language,
+                                "Tip: Click an item to select it, double-click to open it, or right-click for its context menu.",
+                                "Совет: щёлкните, чтобы выбрать элемент, дважды — чтобы открыть, или щёлкните правой кнопкой для контекстного меню.",
+                            ))
                             .color(TEXT),
                         );
                     });
             });
     });
+
+    (updated != preferences).then_some(updated)
 }
 
-fn shortcut(ui: &mut egui::Ui, keys: &str, description: &str) {
-    ui.horizontal(|ui| {
+fn shortcut(
+    ui: &mut egui::Ui,
+    language: Language,
+    keys: &str,
+    english: &'static str,
+    russian: &'static str,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let key_width = (ui.available_width() * 0.4).clamp(110.0, 190.0);
         ui.add_sized(
-            [190.0, 28.0],
+            [key_width, 28.0],
             egui::Label::new(egui::RichText::new(keys).strong().color(TEXT)),
         );
-        ui.label(egui::RichText::new(description).color(MUTED));
+        ui.label(egui::RichText::new(i18n::text(language, english, russian)).color(MUTED));
     });
 }

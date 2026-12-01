@@ -16,18 +16,6 @@ pub enum Page {
 }
 
 impl Page {
-    pub fn title(self) -> &'static str {
-        match self {
-            Page::Home => "Home",
-            Page::Spaces => "Spaces",
-            Page::Collections => "Collections",
-            Page::Recent => "Recent",
-            Page::Drives => "Drives",
-            Page::Settings => "Settings",
-            Page::Folder => "Folder",
-        }
-    }
-
     pub fn localized_title(self, language: Language) -> &'static str {
         let (english, russian) = match self {
             Page::Home => ("Home", "Главная"),
