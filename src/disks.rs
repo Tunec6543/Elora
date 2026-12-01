@@ -21,7 +21,7 @@ pub fn load_disks() -> Result<Vec<DiskInfo>, String> {
         let mount_point = disk.mount_point().display().to_string();
         let drive_name = mount_point.trim_end_matches('\\').trim_end_matches('/');
 
-        let title = format!("Накопитель {drive_name}");
+        let title = drive_name.to_string();
 
         let kind = if disk.is_removable() {
             "Removable".to_string()

@@ -2,6 +2,7 @@ use std::path::Path;
 
 use eframe::egui;
 
+use crate::i18n::{self, Language};
 use crate::nav::{NavRequest, Page, Place};
 use crate::theme::{ACCENT, ACCENT_SOFT, MUTED, TEXT, WHITE};
 use crate::ui::icons::{self, Icon};
@@ -31,6 +32,7 @@ pub fn show(
     current: &Page,
     current_folder: Option<&Path>,
     places: &[Place],
+    language: Language,
 ) -> Option<NavRequest> {
     let sidebar_width = width(compact);
     let mut request = None;
@@ -55,17 +57,21 @@ pub fn show(
                 );
                 ui.add_space(if compact { 18.0 } else { 28.0 });
                 if !compact {
-                    section_title(ui, "SECTIONS");
+                    section_title(
+                        ui,
+                        i18n::text(language, "SECTIONS", "РАЗДЕЛЫ"),
+                    );
                 }
 
                 let sections = [
-                    (Icon::Home, "Home", Page::Home),
-                    (Icon::Spaces, "Spaces", Page::Spaces),
-                    (Icon::Collections, "Collections", Page::Collections),
-                    (Icon::Recent, "Recent", Page::Recent),
-                    (Icon::Drives, "Drives", Page::Drives),
+                    (Icon::Home, "Home", "Главная", Page::Home),
+                    (Icon::Spaces, "Spaces", "Пространства", Page::Spaces),
+                    (Icon::Collections, "Collections", "Коллекции", Page::Collections),
+                    (Icon::Recent, "Recent", "Недавние", Page::Recent),
+                    (Icon::Drives, "Drives", "Диски", Page::Drives),
                 ];
-                for (icon, label, page) in sections {
+                for (icon, english, russian, page) in sections {
+                    let label = i18n::text(language, english, russian);
                     if sidebar_item(ui, icon, label, *current == page, compact) {
                         request = Some(NavRequest::Page(page));
                     }
@@ -73,14 +79,20 @@ pub fn show(
 
                 ui.add_space(if compact { 12.0 } else { 26.0 });
                 if !compact {
-                    section_title(ui, "PLACES");
+                    section_title(ui, i18n::text(language, "PLACES", "МЕСТА"));
                 }
                 for place in places {
                     let selected = match (current_folder, &place.path) {
                         (Some(folder), Some(path)) => folder == path.as_path(),
                         _ => false,
                     };
-                    if sidebar_item(ui, place.icon, place.label, selected, compact) {
+                    let label = match place.label {
+                        "Downloads" => i18n::text(language, "Downloads", "Загрузки"),
+                        "Documents" => i18n::text(language, "Documents", "Документы"),
+                        "Pictures" => i18n::text(language, "Pictures", "Изображения"),
+                        label => label,
+                    };
+                    if sidebar_item(ui, place.icon, label, selected, compact) {
                         if let Some(path) = &place.path {
                             request = Some(NavRequest::Folder(path.clone()));
                         }
@@ -93,7 +105,7 @@ pub fn show(
                 if sidebar_item(
                     ui,
                     Icon::Settings,
-                    "Settings",
+                    i18n::text(language, "Settings", "Настройки"),
                     *current == Page::Settings,
                     compact,
                 ) {
@@ -102,7 +114,11 @@ pub fn show(
                 if !compact {
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("Beyond Files. Beyond Folders.")
+                        egui::RichText::new(i18n::text(
+                            language,
+                            "Beyond Files. Beyond Folders.",
+                            "Больше, чем файлы и папки.",
+                        ))
                             .size(9.0)
                             .color(MUTED),
                     );

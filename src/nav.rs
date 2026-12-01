@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::i18n::{self, Language};
 use crate::ui::icons::Icon;
 
 // Страницы приложения. Для Folder путь хранится в Browser.
@@ -25,6 +26,19 @@ impl Page {
             Page::Settings => "Settings",
             Page::Folder => "Folder",
         }
+    }
+
+    pub fn localized_title(self, language: Language) -> &'static str {
+        let (english, russian) = match self {
+            Page::Home => ("Home", "Главная"),
+            Page::Spaces => ("Spaces", "Пространства"),
+            Page::Collections => ("Collections", "Коллекции"),
+            Page::Recent => ("Recent", "Недавние"),
+            Page::Drives => ("Drives", "Диски"),
+            Page::Settings => ("Settings", "Настройки"),
+            Page::Folder => ("Folder", "Папка"),
+        };
+        i18n::text(language, english, russian)
     }
 }
 

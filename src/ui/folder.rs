@@ -22,6 +22,19 @@ pub enum FolderAction {
     Back,
     Forward,
     Up,
+    Refresh,
+    Address(String),
+    Search(String),
+    NewFolder,
+    BeginRename,
+    Rename(String),
+    Delete,
+    Copy,
+    Cut,
+    Paste,
+    ClearStatus,
+    FocusAddress,
+    FocusSearch,
 }
 
 /// Страница с содержимым папки.
@@ -31,7 +44,7 @@ pub fn show(ui: &mut egui::Ui, browser: &Browser) -> Option<FolderAction> {
     toolbar(ui, browser, &mut action);
     ui.add_space(14.0);
 
-    egui::Frame::new()
+    let frame = egui::Frame::new()
         .fill(WHITE)
         .corner_radius(18.0)
         .inner_margin(20.0)
@@ -49,20 +62,47 @@ pub fn show(ui: &mut egui::Ui, browser: &Browser) -> Option<FolderAction> {
                     ui.colored_label(ACCENT, format!("Не удалось открыть папку: {error}"));
                 }
                 LoadState::Ready(entries) => {
+                    let query = browser.search_query.to_lowercase();
+                    let visible_count = if query.is_empty() {
+                        entries.len()
+                    } else {
+                        entries
+                            .iter()
+                            .filter(|entry| entry.name.to_lowercase().contains(&query))
+                            .count()
+                    };
                     if entries.is_empty() {
                         ui.label(egui::RichText::new("Папка пуста.").color(MUTED));
+                    } else if visible_count == 0 {
+                        ui.label(egui::RichText::new("Ничего не найдено.").color(MUTED));
                     } else {
                         file_list(ui, browser, entries, &mut action);
                     }
                 }
             }
         });
+    frame.response.context_menu(|ui| {
+        if ui.button("New folder").clicked() {
+            action = Some(FolderAction::NewFolder);
+            ui.close();
+        }
+        if ui.button("Paste").clicked() {
+            action = Some(FolderAction::Paste);
+            ui.close();
+        }
+        if ui.button("Refresh").clicked() {
+            action = Some(FolderAction::Refresh);
+            ui.close();
+        }
+    });
 
     action
 }
 
 // Панель с кнопками навигации и текущим путём.
 fn toolbar(ui: &mut egui::Ui, browser: &Browser, action: &mut Option<FolderAction>) {
+    let mut address = browser.address.clone();
+    let mut search = browser.search_query.clone();
     egui::Frame::new()
         .fill(WHITE)
         .corner_radius(15.0)
@@ -81,13 +121,76 @@ fn toolbar(ui: &mut egui::Ui, browser: &Browser, action: &mut Option<FolderActio
                 }
 
                 ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(browser.path.display().to_string())
-                        .strong()
-                        .color(TEXT),
+                let address_width = (ui.available_width() - 330.0).clamp(180.0, 520.0);
+                let address_response = ui.add_sized(
+                    [address_width, 30.0],
+                    egui::TextEdit::singleline(&mut address)
+                        .id(egui::Id::unique("folder_address"))
+                        .hint_text("Folder path"),
                 );
+                if matches!(action, Some(FolderAction::FocusAddress)) {
+                    address_response.request_focus();
+                }
+                if address_response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    *action = Some(FolderAction::Address(address.clone()));
+                }
+
+                if ui.button("New").on_hover_text("Create folder").clicked() {
+                    *action = Some(FolderAction::NewFolder);
+                }
+                if ui.button("Rename").clicked() {
+                    *action = Some(FolderAction::BeginRename);
+                }
+                if ui.button("Delete").clicked() {
+                    *action = Some(FolderAction::Delete);
+                }
+                if ui.button("Copy").clicked() {
+                    *action = Some(FolderAction::Copy);
+                }
+                if ui.button("Cut").clicked() {
+                    *action = Some(FolderAction::Cut);
+                }
+                if ui.button("Paste").clicked() {
+                    *action = Some(FolderAction::Paste);
+                }
+                if ui.button("Refresh").clicked() {
+                    *action = Some(FolderAction::Refresh);
+                }
             });
+            ui.add_space(6.0);
+            let search_response = ui.add_sized(
+                [ui.available_width(), 28.0],
+                egui::TextEdit::singleline(&mut search)
+                    .id(egui::Id::unique("folder_search"))
+                    .hint_text("Search current folder"),
+            );
+            if matches!(action, Some(FolderAction::FocusSearch)) {
+                search_response.request_focus();
+            }
+            if search_response.changed() {
+                *action = Some(FolderAction::Search(search));
+            }
         });
+
+    if let Some(status) = &browser.status {
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(ACCENT_SOFT)
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(status);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Dismiss").clicked() {
+                            *action = Some(FolderAction::ClearStatus);
+                        }
+                    });
+                });
+            });
+    }
 }
 
 // Квадратная кнопка с нарисованной иконкой. Возвращает true при нажатии.
@@ -133,10 +236,42 @@ fn file_list(
     column_header(ui, browser, action);
     ui.add_space(6.0);
 
+    if browser.editing_name {
+        let mut name = browser.name_editor.clone();
+        ui.horizontal(|ui| {
+            ui.label("Name:");
+            let response = ui.add_sized(
+                [ui.available_width() - 90.0, 28.0],
+                egui::TextEdit::singleline(&mut name).id_source("rename_name"),
+            );
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                *action = Some(FolderAction::Rename(name.clone()));
+            }
+            if ui.button("Apply").clicked() {
+                *action = Some(FolderAction::Rename(name));
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    let query = browser.search_query.to_lowercase();
+    let visible: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            if query.is_empty() || entry.name.to_lowercase().contains(&query) {
+                Some(index)
+            } else {
+                None
+            }
+        })
+        .collect();
+
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show_rows(ui, ROW_HEIGHT, entries.len(), |ui, range| {
-            for index in range {
+        .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
+            for visible_index in range {
+                let index = visible[visible_index];
                 let entry = &entries[index];
                 let selected = browser.selected.as_ref() == Some(&entry.path);
                 file_row(ui, entry, selected, action);
@@ -291,7 +426,43 @@ fn file_row(
         } else {
             FolderAction::Open(entry.path.clone())
         });
+    } else if response.secondary_clicked() {
+        *action = Some(FolderAction::Select(entry.path.clone()));
     } else if response.clicked() {
         *action = Some(FolderAction::Select(entry.path.clone()));
     }
+
+    response.context_menu(|ui| {
+        if entry.is_dir {
+            if ui.button("Open").clicked() {
+                *action = Some(FolderAction::Navigate(entry.path.clone()));
+                ui.close();
+            }
+        } else if ui.button("Open").clicked() {
+            *action = Some(FolderAction::Open(entry.path.clone()));
+            ui.close();
+        }
+
+        ui.separator();
+
+        if ui.button("Cut").clicked() {
+            *action = Some(FolderAction::Cut);
+            ui.close();
+        }
+        if ui.button("Copy").clicked() {
+            *action = Some(FolderAction::Copy);
+            ui.close();
+        }
+        if ui.button("Rename").clicked() {
+            *action = Some(FolderAction::BeginRename);
+            ui.close();
+        }
+
+        ui.separator();
+
+        if ui.button("Delete").clicked() {
+            *action = Some(FolderAction::Delete);
+            ui.close();
+        }
+    });
 }

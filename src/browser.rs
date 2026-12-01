@@ -18,22 +18,47 @@ pub enum LoadState {
 pub struct Browser {
     pub path: PathBuf,
     pub state: LoadState,
+    pub show_hidden: bool,
     pub selected: Option<PathBuf>,
     pub sort_key: SortKey,
     pub ascending: bool,
+    pub search_query: String,
+    pub address: String,
+    pub status: Option<String>,
+    pub editing_name: bool,
+    pub name_editor: String,
+    pub clipboard: Option<Clipboard>,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
 }
 
+#[derive(Clone)]
+pub enum Clipboard {
+    Copy(Vec<PathBuf>),
+    Cut(Vec<PathBuf>),
+}
+
 impl Browser {
-    pub fn open(path: PathBuf, ctx: &egui::Context) -> Self {
-        let state = spawn_load(path.clone(), ctx);
+    pub fn open(path: PathBuf, ctx: &egui::Context, show_hidden: bool) -> Self {
+        let state = if path.is_dir() {
+            spawn_load(path.clone(), show_hidden, ctx)
+        } else {
+            LoadState::Failed(format!("Folder cannot be opened: {}", path.display()))
+        };
+        let address = path.display().to_string();
         Self {
             path,
             state,
+            show_hidden,
             selected: None,
             sort_key: SortKey::Name,
             ascending: true,
+            search_query: String::new(),
+            address,
+            status: None,
+            editing_name: false,
+            name_editor: String::new(),
+            clipboard: None,
             back: Vec::new(),
             forward: Vec::new(),
         }
@@ -42,6 +67,10 @@ impl Browser {
     // Переход в другую папку с записью в историю
     pub fn navigate(&mut self, path: PathBuf, ctx: &egui::Context) {
         if path == self.path {
+            return;
+        }
+        if !path.is_dir() {
+            self.status = Some(format!("Folder cannot be opened: {}", path.display()));
             return;
         }
         self.back.push(self.path.clone());
@@ -123,6 +152,30 @@ impl Browser {
 
     pub fn select(&mut self, path: PathBuf) {
         self.selected = Some(path);
+        self.editing_name = false;
+    }
+
+    pub fn refresh(&mut self, ctx: &egui::Context) {
+        self.state = spawn_load(self.path.clone(), self.show_hidden, ctx);
+    }
+
+    pub fn set_show_hidden(&mut self, show_hidden: bool, ctx: &egui::Context) {
+        if self.show_hidden != show_hidden {
+            self.show_hidden = show_hidden;
+            self.refresh(ctx);
+        }
+    }
+
+    pub fn set_address(&mut self, address: String, ctx: &egui::Context) -> Result<(), String> {
+        let path = PathBuf::from(address.trim());
+        if !path.exists() {
+            return Err("Path does not exist".to_string());
+        }
+        if !path.is_dir() {
+            return Err("Path is not a folder".to_string());
+        }
+        self.navigate(path, ctx);
+        Ok(())
     }
 
     // Выбранный элемент текущей папки, если он есть в списке.
@@ -135,20 +188,23 @@ impl Browser {
     }
 
     fn load(&mut self, path: PathBuf, ctx: &egui::Context) {
-        self.state = spawn_load(path.clone(), ctx);
+        self.state = spawn_load(path.clone(), self.show_hidden, ctx);
         self.path = path;
+        self.address = self.path.display().to_string();
         self.selected = None;
+        self.editing_name = false;
+        self.search_query.clear();
     }
 }
 
 // Чтение папки в отдельном потоке, чтобы интерфейс не зависал.
 // Старый приёмник при переходе отбрасывается, и результат устаревшей загрузки игнорируется.
-fn spawn_load(path: PathBuf, ctx: &egui::Context) -> LoadState {
+fn spawn_load(path: PathBuf, show_hidden: bool, ctx: &egui::Context) -> LoadState {
     let (sender, receiver) = mpsc::channel();
     let ctx = ctx.clone();
 
     std::thread::spawn(move || {
-        let result = files::read_directory(&path);
+        let result = files::read_directory(&path, show_hidden);
         let _ = sender.send(result);
         ctx.request_repaint();
     });

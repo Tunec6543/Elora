@@ -2,11 +2,12 @@ use eframe::egui;
 
 use crate::disks::DiskInfo;
 use crate::format::format_gb;
+use crate::i18n::{self, Language};
 use crate::theme::{ACCENT, MUTED, TEXT, WHITE};
 
 // Отрисовка одной карточки накопителя
 // Возвращает true, если на карточку нажали
-pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32) -> bool {
+pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32, language: Language) -> bool {
     let used = disk.total.saturating_sub(disk.available);
 
     let used_ratio = if disk.total > 0 {
@@ -17,7 +18,8 @@ pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32) -> bool {
 
     // Плавное изменение заполнения диска
     let animated_ratio = ui.ctx().animate_value_with_time(
-        ui.scope_id().with(("disk_usage", disk.mount_point.as_str())),
+        ui.scope_id()
+            .with(("disk_usage", disk.mount_point.as_str())),
         used_ratio,
         0.45,
     );
@@ -47,7 +49,11 @@ pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32) -> bool {
 
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new(&disk.title)
+                            egui::RichText::new(format!(
+                                "{} {}",
+                                i18n::text(language, "Drive", "Диск"),
+                                disk.title
+                            ))
                                 .size(18.0)
                                 .strong()
                                 .color(TEXT),
@@ -65,7 +71,10 @@ pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32) -> bool {
 
                 // Использованное пространство
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Использовано").color(MUTED));
+                    ui.label(
+                        egui::RichText::new(i18n::text(language, "Used", "Использовано"))
+                            .color(MUTED),
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
@@ -93,7 +102,10 @@ pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32) -> bool {
                 ui.add_space(12.0);
 
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Свободно:").color(MUTED));
+                    ui.label(
+                        egui::RichText::new(i18n::text(language, "Free:", "Свободно:"))
+                            .color(MUTED),
+                    );
 
                     ui.label(
                         egui::RichText::new(format!("{:.1} GB", format_gb(disk.available)))
@@ -108,7 +120,7 @@ pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32) -> bool {
 
                 // Технические характеристики
                 ui.label(
-                    egui::RichText::new("ХАРАКТЕРИСТИКИ")
+                    egui::RichText::new(i18n::text(language, "DETAILS", "ХАРАКТЕРИСТИКИ"))
                         .size(11.0)
                         .strong()
                         .color(MUTED),
@@ -118,20 +130,32 @@ pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32) -> bool {
 
                 ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Тип").size(12.0).color(MUTED));
-                        ui.label(&disk.kind);
+                        ui.label(
+                            egui::RichText::new(i18n::text(language, "Type", "Тип"))
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                        ui.label(if disk.kind == "Removable" {
+                            i18n::text(language, "Removable", "Съёмный")
+                        } else {
+                            &disk.kind
+                        });
                     });
 
                     ui.add_space(24.0);
 
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new("Файловая система")
+                            egui::RichText::new(i18n::text(
+                                language,
+                                "File system",
+                                "Файловая система",
+                            ))
                                 .size(12.0)
                                 .color(MUTED),
                         );
                         ui.label(if disk.file_system.is_empty() {
-                            "Неизвестно"
+                            i18n::text(language, "Unknown", "Неизвестно")
                         } else {
                             &disk.file_system
                         });
@@ -148,7 +172,8 @@ pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32) -> bool {
 
     // Плавная реакция рамки при наведении
     let hover = ui.ctx().animate_bool_with_time(
-        ui.scope_id().with(("disk_card_hover", disk.mount_point.as_str())),
+        ui.scope_id()
+            .with(("disk_card_hover", disk.mount_point.as_str())),
         card.hovered(),
         0.18,
     );

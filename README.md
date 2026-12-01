@@ -53,6 +53,31 @@ Elora is currently an experimental project under active development.
 
 The interface and functionality may change as the project evolves. Some concepts and design decisions are still being explored.
 
+## Requirements and implementation roadmap
+
+### Implemented
+- Navigate folder trees with back, forward, and up history.
+- Browse directories asynchronously with virtualized file rows.
+- Sort folders and files by name, modification time, and size.
+- Open files with the platform default application.
+- Discover, refresh, and open local drives.
+- Search the current folder and enter paths directly.
+- Create, rename, delete, copy, cut, and paste files or folders.
+- Responsive sidebar and adaptive disk cards.
+
+### Core requirements for a full file manager
+- Selection model: single and multi-selection, range selection, select-all, and keyboard focus.
+- File operations: drag-and-drop, overwrite prompts, operation progress, cancellation, undo, trash/recycle bin, and cross-device moves.
+- Tabs and workspaces: independent tabs, split view, recent locations, bookmarks, and remembered session state.
+- Search and organization: recursive search, filters, collections, tags, favorites, and recent files.
+- Media and previews: text/code/image/video/audio previews and thumbnails.
+- Archive support: zip creation/extraction and common archive formats.
+- Permissions and metadata: ownership, permissions, extended attributes, checksums, and properties dialogs.
+- Integrations: context-menu actions, shell launching, network locations, removable-device events, and cloud storage providers.
+- Reliability: conflict-safe background jobs, permission errors, retry logic, crash recovery, and accessible status reporting.
+- Testing: unit tests for file operations and sorting, integration tests for navigation, and UI tests for primary workflows.
+- Packaging: installers, signed releases, automatic updates, localization, and Windows accessibility support.
+
 ## License
 
 No license has been specified yet.

@@ -10,7 +10,7 @@ use crate::nav::{NavRequest, Page, Place, default_places};
 use crate::theme::BACKGROUND;
 use crate::ui::folder::{self, FolderAction};
 use crate::ui::home::{self, HomeAction};
-use crate::ui::{placeholder, sidebar};
+use crate::ui::{placeholder, settings, sidebar};
 
 pub struct EloraApp {
     disks: Vec<DiskInfo>,
@@ -54,6 +54,11 @@ impl EloraApp {
 
     // Открывает папку: переходит в уже созданный Browser или создаёт новый.
     fn open_folder(&mut self, path: PathBuf, ctx: &egui::Context) {
+        if !path.is_dir() {
+            self.error = Some(format!("Folder cannot be opened: {}", path.display()));
+            self.page = Page::Home;
+            return;
+        }
         match &mut self.browser {
             Some(browser) => browser.navigate(path, ctx),
             None => self.browser = Some(Browser::open(path, ctx)),
@@ -78,6 +83,137 @@ impl EloraApp {
                 FolderAction::Back => browser.go_back(ctx),
                 FolderAction::Forward => browser.go_forward(ctx),
                 FolderAction::Up => browser.go_up(ctx),
+                FolderAction::Refresh => browser.refresh(ctx),
+                FolderAction::Address(address) => match browser.set_address(address, ctx) {
+                    Ok(_) => {}
+                    Err(error) => browser.status = Some(error),
+                },
+                FolderAction::Search(query) => browser.search_query = query,
+                FolderAction::NewFolder => {
+                    let result = files::create_folder(&browser.path).and_then(|path| {
+                        browser.selected = Some(path.clone());
+                        browser.name_editor = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        browser.editing_name = true;
+                        Ok(path)
+                    });
+                    match result {
+                        Ok(_) => browser.status = Some("Folder created".to_string()),
+                        Err(error) => browser.status = Some(error),
+                    }
+                    browser.refresh(ctx);
+                }
+                FolderAction::Rename(name) => {
+                    if let Some(path) = browser.selected.clone() {
+                        match files::rename_path(&path, name.trim()) {
+                            Ok(path) => {
+                                browser.selected = Some(path);
+                                browser.status = Some("Renamed".to_string());
+                            }
+                            Err(error) => browser.status = Some(error),
+                        }
+                    }
+                    browser.editing_name = false;
+                    browser.refresh(ctx);
+                }
+                FolderAction::BeginRename => {
+                    if let Some(path) = browser.selected.clone() {
+                        browser.name_editor = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        browser.editing_name = true;
+                    }
+                }
+                FolderAction::Delete => {
+                    if let Some(path) = browser.selected.clone() {
+                        match files::delete_path(&path) {
+                            Ok(_) => {
+                                browser.selected = None;
+                                browser.status = Some("Deleted".to_string());
+                            }
+                            Err(error) => browser.status = Some(error),
+                        }
+                        browser.refresh(ctx);
+                    }
+                }
+                FolderAction::Copy => {
+                    if let Some(path) = browser.selected.clone() {
+                        browser.clipboard = Some(crate::browser::Clipboard::Copy(vec![path]));
+                        browser.status = Some("Copied".to_string());
+                    }
+                }
+                FolderAction::Cut => {
+                    if let Some(path) = browser.selected.clone() {
+                        browser.clipboard = Some(crate::browser::Clipboard::Cut(vec![path]));
+                        browser.status = Some("Ready to move".to_string());
+                    }
+                }
+                FolderAction::Paste => match browser.clipboard.clone() {
+                    Some(crate::browser::Clipboard::Copy(paths)) => {
+                        let mut copied = 0;
+                        let mut error = None;
+                        for path in paths {
+                            match files::copy_path(&path, &browser.path) {
+                                Ok(destination) => {
+                                    copied += 1;
+                                    browser.selected = Some(destination);
+                                }
+                                Err(current) => error = Some(current),
+                            }
+                        }
+                        browser.status = error.or_else(|| Some(format!("Pasted {copied} item(s)")));
+                        browser.refresh(ctx);
+                    }
+                    Some(crate::browser::Clipboard::Cut(paths)) => {
+                        let mut moved = 0;
+                        let mut error = None;
+                        for path in paths {
+                            if let Some(name) = path.file_name() {
+                                let destination = browser.path.join(name);
+                                if destination != path {
+                                    let destination = if destination.exists() {
+                                        let mut index = 1;
+                                        loop {
+                                            let candidate = browser.path.join(format!(
+                                                "{} ({index})",
+                                                name.to_string_lossy()
+                                            ));
+                                            if !candidate.exists() {
+                                                break candidate;
+                                            }
+                                            index += 1;
+                                        }
+                                    } else {
+                                        destination
+                                    };
+                                    match std::fs::rename(&path, &destination) {
+                                        Ok(_) => {
+                                            moved += 1;
+                                            browser.selected = Some(destination);
+                                        }
+                                        Err(current) => error = Some(current.to_string()),
+                                    }
+                                }
+                            }
+                        }
+                        browser.clipboard = None;
+                        browser.status = error.or_else(|| Some(format!("Moved {moved} item(s)")));
+                        browser.refresh(ctx);
+                    }
+                    None => browser.status = Some("Clipboard is empty".to_string()),
+                },
+                FolderAction::ClearStatus => browser.status = None,
+                FolderAction::FocusAddress => ctx.memory_mut(|memory| {
+                    memory.request_focus(egui::Id::unique("folder_address"));
+                }),
+                FolderAction::FocusSearch => ctx.memory_mut(|memory| {
+                    memory.request_focus(egui::Id::unique("folder_search"));
+                }),
             }
         }
     }
@@ -88,7 +224,29 @@ impl EloraApp {
 fn folder_shortcut(ctx: &egui::Context, browser: &Browser) -> Option<FolderAction> {
     use egui::{Key, Modifiers};
 
+    let wants_keyboard_input = ctx.egui_wants_keyboard_input();
     ctx.input_mut(|input| {
+        if input.consume_key(Modifiers::CTRL, Key::N) {
+            return Some(FolderAction::NewFolder);
+        }
+        if input.consume_key(Modifiers::CTRL, Key::C) {
+            return Some(FolderAction::Copy);
+        }
+        if input.consume_key(Modifiers::CTRL, Key::X) {
+            return Some(FolderAction::Cut);
+        }
+        if input.consume_key(Modifiers::CTRL, Key::V) {
+            return Some(FolderAction::Paste);
+        }
+        if input.consume_key(Modifiers::CTRL, Key::L) {
+            return Some(FolderAction::FocusAddress);
+        }
+        if input.consume_key(Modifiers::CTRL, Key::F) {
+            return Some(FolderAction::FocusSearch);
+        }
+        if wants_keyboard_input {
+            return None;
+        }
         if input.consume_key(Modifiers::NONE, Key::Enter) {
             return browser.selected_entry().map(|entry| {
                 if entry.is_dir {
@@ -97,6 +255,15 @@ fn folder_shortcut(ctx: &egui::Context, browser: &Browser) -> Option<FolderActio
                     FolderAction::Open(entry.path.clone())
                 }
             });
+        }
+        if input.consume_key(Modifiers::NONE, Key::F2) {
+            return Some(FolderAction::BeginRename);
+        }
+        if input.consume_key(Modifiers::NONE, Key::F5) {
+            return Some(FolderAction::Refresh);
+        }
+        if input.consume_key(Modifiers::NONE, Key::Delete) {
+            return Some(FolderAction::Delete);
         }
         if input.consume_key(Modifiers::NONE, Key::Backspace)
             || input.consume_key(Modifiers::ALT, Key::ArrowLeft)
@@ -111,6 +278,19 @@ fn folder_shortcut(ctx: &egui::Context, browser: &Browser) -> Option<FolderActio
         }
         None
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_shortcuts_do_not_reenter_the_egui_input_lock() {
+        let context = egui::Context::default();
+        let browser = Browser::open(std::env::temp_dir(), &context);
+
+        assert!(folder_shortcut(&context, &browser).is_none());
+    }
 }
 
 impl eframe::App for EloraApp {
@@ -167,6 +347,9 @@ impl eframe::App for EloraApp {
                             }
                             (Page::Folder, Some(browser)) => {
                                 folder_action = folder::show(ui, browser);
+                            }
+                            (Page::Settings, _) => {
+                                settings::show(ui);
                             }
                             (page, _) => placeholder::show(ui, page.title()),
                         },
