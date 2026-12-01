@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Align2, FontId, Rect, Sense, pos2, vec2};
 
-use crate::browser::{Browser, LoadState};
+use crate::browser::{Browser, LoadState, ViewMode};
 use crate::files::{FileEntry, SortKey};
 use crate::format::{format_modified, format_size};
 use crate::i18n::{self, Language};
@@ -10,11 +10,13 @@ use crate::theme::{
     self, ACCENT, ACCENT_SOFT, BACKGROUND, BORDER, HOVER, MUTED, PAGE_MOTION, SHORT_MOTION, TEXT,
     WHITE,
 };
+use crate::ui::file_icon::FileIconCache;
 use crate::ui::icons::{self, Icon};
 
 const CARD_HEIGHT: f32 = 94.0;
 const CARD_GAP: f32 = 12.0;
 const MIN_CARD_WIDTH: f32 = 220.0;
+const LIST_ROW_HEIGHT: f32 = 42.0;
 
 /// Действия, которые страница папки запрашивает у приложения.
 pub enum FolderAction {
@@ -22,6 +24,7 @@ pub enum FolderAction {
     Open(PathBuf),
     Select(PathBuf),
     Sort(SortKey),
+    SetView(ViewMode),
     Back,
     Forward,
     Up,
@@ -41,7 +44,12 @@ pub enum FolderAction {
 }
 
 /// Страница с содержимым папки.
-pub fn show(ui: &mut egui::Ui, browser: &Browser, language: Language) -> Option<FolderAction> {
+pub fn show(
+    ui: &mut egui::Ui,
+    browser: &Browser,
+    file_icons: &mut FileIconCache,
+    language: Language,
+) -> Option<FolderAction> {
     let mut action = None;
 
     toolbar(ui, browser, language, &mut action);
@@ -102,7 +110,7 @@ pub fn show(ui: &mut egui::Ui, browser: &Browser, language: Language) -> Option<
                         .color(MUTED),
                     );
                 } else {
-                    file_list(ui, browser, entries, language, &mut action);
+                    file_list(ui, browser, entries, file_icons, language, &mut action);
                 }
             }
         }
@@ -323,6 +331,7 @@ fn file_list(
     ui: &mut egui::Ui,
     browser: &Browser,
     entries: &[FileEntry],
+    file_icons: &mut FileIconCache,
     language: Language,
     action: &mut Option<FolderAction>,
 ) {
@@ -363,35 +372,67 @@ fn file_list(
         })
         .collect();
 
-    let grid_width = ui.available_width().max(1.0);
-    let columns = (((grid_width + CARD_GAP) / (MIN_CARD_WIDTH + CARD_GAP)).floor() as usize).max(1);
-    let card_width = ((grid_width - CARD_GAP * (columns - 1) as f32) / columns as f32).max(1.0);
-    let row_count = visible.len().div_ceil(columns);
+    let available_width = ui.available_width().max(1.0);
+    match browser.view_mode {
+        ViewMode::Cards => {
+            let columns = (((available_width + CARD_GAP) / (MIN_CARD_WIDTH + CARD_GAP)).floor()
+                as usize)
+                .max(1);
+            let card_width =
+                ((available_width - CARD_GAP * (columns - 1) as f32) / columns as f32).max(1.0);
+            let row_count = visible.len().div_ceil(columns);
 
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show_rows(
-            ui,
-            CARD_HEIGHT + ui.spacing().item_spacing.y,
-            row_count,
-            |ui, range| {
-                for row in range {
-                    ui.horizontal(|ui| {
-                        for column in 0..columns {
-                            let visible_index = row * columns + column;
-                            if let Some(&index) = visible.get(visible_index) {
-                                let entry = &entries[index];
-                                let selected = browser.selected.as_ref() == Some(&entry.path);
-                                file_card(ui, entry, selected, card_width, language, action);
-                            }
-                            if column + 1 < columns {
-                                ui.add_space(CARD_GAP);
-                            }
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show_rows(
+                    ui,
+                    CARD_HEIGHT + ui.spacing().item_spacing.y,
+                    row_count,
+                    |ui, range| {
+                        for row in range {
+                            ui.horizontal(|ui| {
+                                for column in 0..columns {
+                                    let visible_index = row * columns + column;
+                                    if let Some(&index) = visible.get(visible_index) {
+                                        let entry = &entries[index];
+                                        let selected =
+                                            browser.selected.as_ref() == Some(&entry.path);
+                                        file_card(
+                                            ui, entry, selected, card_width, file_icons, language,
+                                            action,
+                                        );
+                                    }
+                                    if column + 1 < columns {
+                                        ui.add_space(CARD_GAP);
+                                    }
+                                }
+                            });
                         }
-                    });
-                }
-            },
-        );
+                    },
+                );
+        }
+        ViewMode::List => {
+            let row_height = LIST_ROW_HEIGHT + ui.spacing().item_spacing.y;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show_rows(ui, row_height, visible.len(), |ui, range| {
+                    for visible_index in range {
+                        let index = visible[visible_index];
+                        let entry = &entries[index];
+                        let selected = browser.selected.as_ref() == Some(&entry.path);
+                        file_row(
+                            ui,
+                            entry,
+                            selected,
+                            available_width,
+                            file_icons,
+                            language,
+                            action,
+                        );
+                    }
+                });
+        }
+    }
 }
 
 fn sort_controls(
@@ -420,6 +461,19 @@ fn sort_controls(
                 *action = Some(FolderAction::Sort(key));
             }
         }
+
+        ui.add_space(8.0);
+        for (mode, label) in [
+            (ViewMode::Cards, i18n::text(language, "Cards", "Карточки")),
+            (ViewMode::List, i18n::text(language, "List", "Список")),
+        ] {
+            if ui
+                .selectable_label(browser.view_mode == mode, label)
+                .clicked()
+            {
+                *action = Some(FolderAction::SetView(mode));
+            }
+        }
     });
 }
 
@@ -428,6 +482,7 @@ fn file_card(
     entry: &FileEntry,
     selected: bool,
     card_width: f32,
+    file_icons: &mut FileIconCache,
     language: Language,
     action: &mut Option<FolderAction>,
 ) {
@@ -461,11 +516,6 @@ fn file_card(
         egui::StrokeKind::Inside,
     );
 
-    let (icon, icon_color) = if entry.is_dir {
-        (Icon::Folder, ACCENT)
-    } else {
-        (Icon::File, MUTED)
-    };
     let icon_tile = Rect::from_min_size(
         pos2(card_rect.left() + 14.0, card_rect.top() + 14.0),
         vec2(38.0, 38.0),
@@ -475,12 +525,8 @@ fn file_card(
         theme::CONTROL_RADIUS,
         ACCENT_SOFT.lerp_to_gamma(BACKGROUND, if entry.is_dir { 0.0 } else { 1.0 }),
     );
-    icons::paint(
-        painter,
-        Rect::from_center_size(icon_tile.center(), vec2(20.0, 20.0)),
-        icon,
-        icon_color,
-    );
+    let icon_rect = Rect::from_center_size(icon_tile.center(), vec2(20.0, 20.0));
+    let icon_error = paint_entry_icon(painter, entry, icon_rect, file_icons);
 
     let name_left = icon_tile.right() + 12.0;
     let name_right = card_rect.right() - 12.0;
@@ -495,6 +541,25 @@ fn file_card(
         FontId::proportional(13.0),
         TEXT,
     );
+
+    if let Some(label) = automatic_category(entry, language) {
+        let label_font = FontId::proportional(10.0);
+        let galley = painter.layout_no_wrap(label.to_string(), label_font, ACCENT);
+        let badge_size = galley.size() + vec2(12.0, 6.0);
+        let badge_rect = Rect::from_min_size(
+            pos2(name_left, card_rect.top() + 37.0),
+            vec2(
+                badge_size.x.min((name_right - name_left).max(1.0)),
+                badge_size.y,
+            ),
+        );
+        painter.rect_filled(badge_rect, theme::CONTROL_RADIUS, ACCENT_SOFT);
+        painter.with_clip_rect(badge_rect.shrink(5.0)).galley(
+            badge_rect.left_top() + vec2(6.0, 3.0),
+            galley,
+            ACCENT,
+        );
+    }
 
     let metadata_clip = Rect::from_min_max(
         pos2(card_rect.left() + 14.0, card_rect.top() + 58.0),
@@ -518,8 +583,155 @@ fn file_card(
         );
     }
 
+    file_entry_interactions(response, entry, icon_error, language, action);
+}
+
+fn file_row(
+    ui: &mut egui::Ui,
+    entry: &FileEntry,
+    selected: bool,
+    row_width: f32,
+    file_icons: &mut FileIconCache,
+    language: Language,
+    action: &mut Option<FolderAction>,
+) {
+    let (rect, response) = ui.allocate_exact_size(vec2(row_width, LIST_ROW_HEIGHT), Sense::click());
+    let painter = ui.painter();
+    let hover_amount = ui.ctx().animate_bool_with_time(
+        ui.make_persistent_id(("file_list_row_hover", entry.path.as_path())),
+        response.hovered(),
+        SHORT_MOTION,
+    );
+    let selected_amount = ui.ctx().animate_bool_with_time(
+        ui.make_persistent_id(("file_list_row_selected", entry.path.as_path())),
+        selected,
+        SHORT_MOTION,
+    );
+    if hover_amount > 0.01 || selected_amount > 0.01 {
+        painter.rect_filled(
+            rect,
+            theme::CONTROL_RADIUS,
+            WHITE
+                .lerp_to_gamma(HOVER, hover_amount)
+                .lerp_to_gamma(ACCENT_SOFT, selected_amount),
+        );
+    }
+
+    let icon_rect =
+        Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(22.0, 22.0));
+    let icon_error = paint_entry_icon(painter, entry, icon_rect, file_icons);
+
+    let mut right = rect.right() - 12.0;
+    let show_size = row_width >= 430.0;
+    let show_modified = row_width >= 600.0;
+    if show_size {
+        if !entry.is_dir {
+            painter.text(
+                pos2(right, rect.center().y),
+                Align2::RIGHT_CENTER,
+                format_size(entry.size),
+                FontId::proportional(11.0),
+                MUTED,
+            );
+        }
+        right -= 82.0;
+    }
+    if show_modified {
+        painter.text(
+            pos2(right, rect.center().y),
+            Align2::RIGHT_CENTER,
+            format_modified(entry.modified),
+            FontId::proportional(11.0),
+            MUTED,
+        );
+        right -= 142.0;
+    }
+
+    let label_width = if row_width < 360.0 { 68.0 } else { 92.0 };
+    let label_rect = Rect::from_min_max(
+        pos2(right - label_width, rect.top() + 7.0),
+        pos2(right, rect.bottom() - 7.0),
+    );
+    if let Some(label) = automatic_category(entry, language) {
+        painter.rect_filled(label_rect, theme::CONTROL_RADIUS, ACCENT_SOFT);
+        painter.with_clip_rect(label_rect.shrink(4.0)).text(
+            label_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(10.0),
+            ACCENT,
+        );
+    }
+
+    let name_left = rect.left() + 42.0;
+    let name_right = (label_rect.left() - 10.0).max(name_left);
+    painter
+        .with_clip_rect(Rect::from_min_max(
+            pos2(name_left, rect.top()),
+            pos2(name_right, rect.bottom()),
+        ))
+        .text(
+            pos2(name_left, rect.center().y),
+            Align2::LEFT_CENTER,
+            &entry.name,
+            FontId::proportional(13.0),
+            TEXT,
+        );
+
+    file_entry_interactions(response, entry, icon_error, language, action);
+}
+
+fn paint_entry_icon(
+    painter: &egui::Painter,
+    entry: &FileEntry,
+    rect: Rect,
+    file_icons: &mut FileIconCache,
+) -> Option<String> {
+    if entry.is_dir {
+        icons::paint(painter, rect, Icon::Folder, ACCENT);
+        return None;
+    }
+
+    match file_icons.request(&entry.path) {
+        Ok(Some(texture)) => {
+            painter.image(
+                texture,
+                rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                WHITE,
+            );
+        }
+        Ok(None) => icons::paint(painter, rect, Icon::File, MUTED),
+        Err(error) => {
+            icons::paint(painter, rect, Icon::File, MUTED);
+            return Some(error);
+        }
+    }
+    None
+}
+
+fn file_entry_interactions(
+    response: egui::Response,
+    entry: &FileEntry,
+    icon_error: Option<String>,
+    language: Language,
+    action: &mut Option<FolderAction>,
+) {
+    let tooltip = if let Some(error) = icon_error {
+        format!(
+            "{}\n{}: {error}",
+            entry.path.display(),
+            i18n::text(
+                language,
+                "System icon unavailable; using generic icon",
+                "Системный значок недоступен; используется стандартный"
+            )
+        )
+    } else {
+        entry.path.display().to_string()
+    };
     let response = response
-        .on_hover_text(entry.path.display().to_string())
+        .on_hover_text(tooltip)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.double_clicked() {
         *action = Some(if entry.is_dir {
@@ -575,4 +787,75 @@ fn file_card(
             ui.close();
         }
     });
+}
+
+fn automatic_category(entry: &FileEntry, language: Language) -> Option<&'static str> {
+    if entry.is_dir {
+        return None;
+    }
+
+    let extension = entry
+        .path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (english, russian) = match extension.as_str() {
+        "pdf" | "doc" | "docx" | "docm" | "odt" | "rtf" | "txt" | "md" | "markdown" | "csv"
+        | "xls" | "xlsx" | "xlsm" | "ods" | "ppt" | "pptx" | "odp" | "epub" | "mobi" => {
+            ("Document", "Документ")
+        }
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "webp" | "svg" | "ico"
+        | "heic" | "heif" | "avif" | "psd" | "raw" | "dng" => ("Image", "Изображение"),
+        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "opus" | "aiff" | "mid"
+        | "midi" => ("Audio", "Аудио"),
+        "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "m4v" | "mpeg" | "mpg" | "3gp" | "flv" => {
+            ("Video", "Видео")
+        }
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "tgz" | "tbz2" | "txz"
+        | "cab" | "iso" | "dmg" => ("Archive", "Архив"),
+        "rs" | "py" | "pyw" | "js" | "jsx" | "ts" | "tsx" | "java" | "c" | "h" | "hpp" | "cpp"
+        | "cc" | "cs" | "go" | "rb" | "php" | "swift" | "kt" | "kts" | "vue" | "svelte"
+        | "html" | "htm" | "css" | "scss" | "sass" | "less" | "json" | "yaml" | "yml" | "toml"
+        | "xml" | "sql" | "sh" | "bash" | "zsh" | "ps1" | "bat" | "cmd" | "lua" | "dart" | "ex"
+        | "exs" | "erl" | "hs" | "scala" | "r" | "ipynb" => ("Code", "Код"),
+        _ => ("Other", "Другое"),
+    };
+
+    Some(i18n::text(language, english, russian))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, is_dir: bool) -> FileEntry {
+        FileEntry {
+            name: path.to_string(),
+            path: PathBuf::from(path),
+            is_dir,
+            size: 0,
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn assigns_categories_from_file_extensions_and_leaves_folders_unlabelled() {
+        assert_eq!(
+            automatic_category(&entry("photo.PNG", false), Language::English),
+            Some("Image")
+        );
+        assert_eq!(
+            automatic_category(&entry("notes.md", false), Language::Russian),
+            Some("Документ")
+        );
+        assert_eq!(
+            automatic_category(&entry("unknown.bin", false), Language::English),
+            Some("Other")
+        );
+        assert_eq!(
+            automatic_category(&entry("Pictures", true), Language::English),
+            None
+        );
+    }
 }

@@ -14,10 +14,17 @@ pub enum LoadState {
     Failed(String),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum ViewMode {
+    Cards,
+    List,
+}
+
 // Текущая открытая папка и история переходов
 pub struct Browser {
     pub path: PathBuf,
     pub state: LoadState,
+    pub view_mode: ViewMode,
     pub show_hidden: bool,
     pub selected: Option<PathBuf>,
     pub sort_key: SortKey,
@@ -49,6 +56,7 @@ impl Browser {
         Self {
             path,
             state,
+            view_mode: ViewMode::Cards,
             show_hidden,
             selected: None,
             sort_key: SortKey::Name,

@@ -104,6 +104,10 @@ pub fn show(
                 shortcut(ui, preferences.language, "Enter", "Open the selected folder or file", "Открыть выбранную папку или файл");
                 shortcut(ui, preferences.language, "Backspace / Alt+Left", "Go back", "Назад");
                 shortcut(ui, preferences.language, "Alt+Right", "Go forward", "Вперёд");
+                shortcut(ui, preferences.language, "Mouse 4", "Go back", "Назад");
+                shortcut(ui, preferences.language, "Mouse 5", "Go forward", "Вперёд");
+                shortcut(ui, preferences.language, "Shift + +", "Switch to list view", "Переключиться в режим списка");
+                shortcut(ui, preferences.language, "Shift + -", "Switch to card view", "Переключиться в режим карточек");
                 shortcut(ui, preferences.language, "Alt+Up", "Go to the parent folder", "Перейти в родительскую папку");
                 shortcut(ui, preferences.language, "Ctrl+N", "Create a new folder", "Создать папку");
                 shortcut(ui, preferences.language, "Ctrl+C", "Copy the selected item", "Копировать выбранный элемент");

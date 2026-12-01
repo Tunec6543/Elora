@@ -13,6 +13,9 @@ Rather than treating file management as a collection of folders and paths, Elora
 - **Disk Overview** — visual representation of available storage devices.
 - **Storage Information** — disk capacity, media type, device name, file system, and temperature availability.
 - **Volume Statistics** — background recursive file counts with a breakdown by file type; inaccessible entries are reported.
+- **Automatic File Labels** — classify file cards by type using their extensions.
+- **System File Icons** — resolve icons from each source path, including icons configured in Windows shortcut Properties.
+- **Flexible File Views** — switch between responsive cards and a compact list using the toolbar or Shift + Plus / Shift + Minus.
 - **Visual Interface** — a clean and minimal interface with a focus on readability.
 - **Unified Design System** — consistent surfaces, borders, spacing, and terracotta interaction states.
 - **Smooth Motion** — subtle page transitions, navigation and row hover feedback, and animated disk usage.
@@ -61,10 +64,14 @@ The interface and functionality may change as the project evolves. Some concepts
 ### Implemented
 - Navigate folder trees with back, forward, and up history.
 - Browse directories asynchronously with virtualized file rows.
+- Switch between responsive card and list layouts, using Shift + Plus and Shift + Minus shortcuts.
 - Sort folders and files by name, modification time, and size.
 - Open files with the platform default application.
 - Discover, refresh, and open local drives.
 - Display media and volume details, plus background file counts by type; unavailable temperature readings are labeled rather than guessed.
+- Automatically label files as documents, images, audio, video, archives, code, or other.
+- Load each file's icon from the Windows Shell, honoring icons configured for `.lnk` shortcuts.
+- Use mouse side buttons to navigate backward and forward through folder history.
 - Search the current folder and enter paths directly.
 - Choose English or Russian; the selection is saved between launches.
 - Show or hide dotfiles and Windows hidden files from Settings.

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::browser::Browser;
+use crate::browser::{Browser, ViewMode};
 use crate::disks::{DiskInfo, DiskStatisticsScanner, load_disks};
 use crate::files;
 use crate::i18n;
@@ -12,11 +12,12 @@ use crate::preferences::Preferences;
 use crate::theme::{self, BACKGROUND};
 use crate::ui::folder::{self, FolderAction};
 use crate::ui::home::{self, HomeAction};
-use crate::ui::{placeholder, settings, sidebar};
+use crate::ui::{file_icon::FileIconCache, placeholder, settings, sidebar};
 
 pub struct EloraApp {
     disks: Vec<DiskInfo>,
     disk_statistics: DiskStatisticsScanner,
+    file_icons: FileIconCache,
     error: Option<String>,
     last_scan: Instant,
     page: Page,
@@ -39,10 +40,12 @@ impl EloraApp {
         };
         let mut disk_statistics = DiskStatisticsScanner::new();
         disk_statistics.sync_disks(&disks, false);
+        let file_icons = FileIconCache::new();
 
         Self {
             disks,
             disk_statistics,
+            file_icons,
             error,
             last_scan: Instant::now(),
             page: Page::Home,
@@ -113,6 +116,7 @@ impl EloraApp {
                 FolderAction::Open(path) => files::open_with_default_app(path),
                 FolderAction::Select(path) => browser.select(path),
                 FolderAction::Sort(key) => browser.set_sort(key),
+                FolderAction::SetView(mode) => browser.view_mode = mode,
                 FolderAction::Back => browser.go_back(ctx),
                 FolderAction::Forward => browser.go_forward(ctx),
                 FolderAction::Up => browser.go_up(ctx),
@@ -314,7 +318,7 @@ impl EloraApp {
 // Горячие клавиши страницы папки:
 // Enter — открыть выбранное, Backspace или Alt+← — назад, Alt+→ — вперёд, Alt+↑ — наверх.
 fn folder_shortcut(ctx: &egui::Context, browser: &Browser) -> Option<FolderAction> {
-    use egui::{Key, Modifiers};
+    use egui::{Key, Modifiers, PointerButton};
 
     let wants_keyboard_input = ctx.egui_wants_keyboard_input();
     ctx.input_mut(|input| {
@@ -335,6 +339,12 @@ fn folder_shortcut(ctx: &egui::Context, browser: &Browser) -> Option<FolderActio
         }
         if input.consume_key(Modifiers::CTRL, Key::F) {
             return Some(FolderAction::FocusSearch);
+        }
+        if input.pointer.button_pressed(PointerButton::Extra1) {
+            return Some(FolderAction::Back);
+        }
+        if input.pointer.button_pressed(PointerButton::Extra2) {
+            return Some(FolderAction::Forward);
         }
         if wants_keyboard_input {
             return None;
@@ -368,6 +378,12 @@ fn folder_shortcut(ctx: &egui::Context, browser: &Browser) -> Option<FolderActio
         if input.consume_key(Modifiers::ALT, Key::ArrowUp) {
             return Some(FolderAction::Up);
         }
+        if input.consume_key(Modifiers::SHIFT, Key::Plus) {
+            return Some(FolderAction::SetView(ViewMode::List));
+        }
+        if input.consume_key(Modifiers::SHIFT, Key::Minus) {
+            return Some(FolderAction::SetView(ViewMode::Cards));
+        }
         None
     })
 }
@@ -376,12 +392,75 @@ fn folder_shortcut(ctx: &egui::Context, browser: &Browser) -> Option<FolderActio
 mod tests {
     use super::*;
 
+    fn action_for_mouse_button(button: egui::PointerButton) -> Option<FolderAction> {
+        let context = egui::Context::default();
+        let browser = Browser::open(std::env::temp_dir(), &context, false);
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(0.0, 0.0),
+            button,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+
+        let mut action = None;
+        let mut output = context.run_ui(input, |_| {
+            action = folder_shortcut(&context, &browser);
+        });
+        output.textures_delta.clear();
+        action
+    }
+
+    fn action_for_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<FolderAction> {
+        let context = egui::Context::default();
+        let browser = Browser::open(std::env::temp_dir(), &context, false);
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+
+        let mut action = None;
+        let mut output = context.run_ui(input, |_| {
+            action = folder_shortcut(&context, &browser);
+        });
+        output.textures_delta.clear();
+        action
+    }
+
     #[test]
     fn folder_shortcuts_do_not_reenter_the_egui_input_lock() {
         let context = egui::Context::default();
         let browser = Browser::open(std::env::temp_dir(), &context, false);
 
         assert!(folder_shortcut(&context, &browser).is_none());
+    }
+
+    #[test]
+    fn extra_mouse_buttons_navigate_folder_history() {
+        assert!(matches!(
+            action_for_mouse_button(egui::PointerButton::Extra1),
+            Some(FolderAction::Back)
+        ));
+        assert!(matches!(
+            action_for_mouse_button(egui::PointerButton::Extra2),
+            Some(FolderAction::Forward)
+        ));
+    }
+
+    #[test]
+    fn shift_plus_and_minus_switch_file_views() {
+        assert!(matches!(
+            action_for_key(egui::Key::Plus, egui::Modifiers::SHIFT),
+            Some(FolderAction::SetView(ViewMode::List))
+        ));
+        assert!(matches!(
+            action_for_key(egui::Key::Minus, egui::Modifiers::SHIFT),
+            Some(FolderAction::SetView(ViewMode::Cards))
+        ));
     }
 }
 
@@ -398,6 +477,9 @@ impl eframe::App for EloraApp {
             browser.poll();
         }
         if self.disk_statistics.poll() {
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
+        if self.file_icons.poll(ui.ctx()) {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
 
@@ -459,8 +541,12 @@ impl eframe::App for EloraApp {
                                     );
                                 }
                                 (Page::Folder, Some(browser)) => {
-                                    folder_action =
-                                        folder::show(ui, browser, self.preferences.language);
+                                    folder_action = folder::show(
+                                        ui,
+                                        browser,
+                                        &mut self.file_icons,
+                                        self.preferences.language,
+                                    );
                                 }
                                 (Page::Settings, _) => {
                                     updated_preferences = settings::show(
