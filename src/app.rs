@@ -5,6 +5,7 @@ use eframe::egui;
 
 use crate::browser::Browser;
 use crate::disks::{DiskInfo, load_disks};
+use crate::files;
 use crate::nav::{NavRequest, Page, Place, default_places};
 use crate::theme::BACKGROUND;
 use crate::ui::folder::{self, FolderAction};
@@ -71,12 +72,45 @@ impl EloraApp {
         if let Some(browser) = &mut self.browser {
             match action {
                 FolderAction::Navigate(path) => browser.navigate(path, ctx),
+                FolderAction::Open(path) => files::open_with_default_app(path),
+                FolderAction::Select(path) => browser.select(path),
+                FolderAction::Sort(key) => browser.set_sort(key),
                 FolderAction::Back => browser.go_back(ctx),
                 FolderAction::Forward => browser.go_forward(ctx),
                 FolderAction::Up => browser.go_up(ctx),
             }
         }
     }
+}
+
+// Горячие клавиши страницы папки:
+// Enter — открыть выбранное, Backspace или Alt+← — назад, Alt+→ — вперёд, Alt+↑ — наверх.
+fn folder_shortcut(ctx: &egui::Context, browser: &Browser) -> Option<FolderAction> {
+    use egui::{Key, Modifiers};
+
+    ctx.input_mut(|input| {
+        if input.consume_key(Modifiers::NONE, Key::Enter) {
+            return browser.selected_entry().map(|entry| {
+                if entry.is_dir {
+                    FolderAction::Navigate(entry.path.clone())
+                } else {
+                    FolderAction::Open(entry.path.clone())
+                }
+            });
+        }
+        if input.consume_key(Modifiers::NONE, Key::Backspace)
+            || input.consume_key(Modifiers::ALT, Key::ArrowLeft)
+        {
+            return Some(FolderAction::Back);
+        }
+        if input.consume_key(Modifiers::ALT, Key::ArrowRight) {
+            return Some(FolderAction::Forward);
+        }
+        if input.consume_key(Modifiers::ALT, Key::ArrowUp) {
+            return Some(FolderAction::Up);
+        }
+        None
+    })
 }
 
 impl eframe::App for EloraApp {
@@ -143,6 +177,12 @@ impl eframe::App for EloraApp {
         // Действия обрабатываются после отрисовки, когда данные уже не заимствованы.
         let ctx = ui.ctx().clone();
         let mut changed = false;
+
+        if folder_action.is_none() && self.page == Page::Folder {
+            if let Some(browser) = &self.browser {
+                folder_action = folder_shortcut(&ctx, browser);
+            }
+        }
 
         if let Some(request) = nav {
             self.apply_nav(request, &ctx);

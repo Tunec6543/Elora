@@ -13,6 +13,7 @@ eframe = { version = "0.37", default-features = false, features = [
 ] }
 sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
 dirs = "6"
+opener = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [profile.dev]

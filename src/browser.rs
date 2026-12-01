@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui;
 
-use crate::files::{self, FileEntry};
+use crate::files::{self, FileEntry, SortKey};
 
 type LoadResult = Result<Vec<FileEntry>, String>;
 
@@ -18,6 +18,9 @@ pub enum LoadState {
 pub struct Browser {
     pub path: PathBuf,
     pub state: LoadState,
+    pub selected: Option<PathBuf>,
+    pub sort_key: SortKey,
+    pub ascending: bool,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
 }
@@ -28,6 +31,9 @@ impl Browser {
         Self {
             path,
             state,
+            selected: None,
+            sort_key: SortKey::Name,
+            ascending: true,
             back: Vec::new(),
             forward: Vec::new(),
         }
@@ -78,9 +84,14 @@ impl Browser {
 
     // Проверка, не завершилась ли фоновая загрузка. Вызывается каждый кадр.
     pub fn poll(&mut self) {
+        let (key, ascending) = (self.sort_key, self.ascending);
+
         let next = match &self.state {
             LoadState::Loading(receiver) => match receiver.try_recv() {
-                Ok(Ok(entries)) => Some(LoadState::Ready(entries)),
+                Ok(Ok(mut entries)) => {
+                    files::sort_entries(&mut entries, key, ascending);
+                    Some(LoadState::Ready(entries))
+                }
                 Ok(Err(error)) => Some(LoadState::Failed(error)),
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => {
@@ -95,9 +106,38 @@ impl Browser {
         }
     }
 
+    // Клик по заголовку колонки: повторный клик меняет направление сортировки.
+    pub fn set_sort(&mut self, key: SortKey) {
+        if self.sort_key == key {
+            self.ascending = !self.ascending;
+        } else {
+            self.sort_key = key;
+            self.ascending = true;
+        }
+
+        let (key, ascending) = (self.sort_key, self.ascending);
+        if let LoadState::Ready(entries) = &mut self.state {
+            files::sort_entries(entries, key, ascending);
+        }
+    }
+
+    pub fn select(&mut self, path: PathBuf) {
+        self.selected = Some(path);
+    }
+
+    // Выбранный элемент текущей папки, если он есть в списке.
+    pub fn selected_entry(&self) -> Option<&FileEntry> {
+        let selected = self.selected.as_ref()?;
+        match &self.state {
+            LoadState::Ready(entries) => entries.iter().find(|entry| &entry.path == selected),
+            _ => None,
+        }
+    }
+
     fn load(&mut self, path: PathBuf, ctx: &egui::Context) {
         self.state = spawn_load(path.clone(), ctx);
         self.path = path;
+        self.selected = None;
     }
 }
 
