@@ -16,6 +16,7 @@ const CATEGORIES: [FileCategory; 7] = [
     FileCategory::Code,
     FileCategory::Other,
 ];
+const MAX_LARGEST_FILES: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct CategoryUsage {
@@ -31,12 +32,27 @@ pub struct LargeFolder {
 }
 
 #[derive(Clone, Debug)]
+pub struct ExtensionUsage {
+    pub extension: Option<String>,
+    pub file_count: u64,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LargeFile {
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct StorageAnalysis {
     pub completed_at: i64,
     pub file_count: u64,
     pub total_bytes: u64,
     pub skipped_directories: u64,
     pub categories: Vec<CategoryUsage>,
+    pub extensions: Vec<ExtensionUsage>,
+    pub largest_files: Vec<LargeFile>,
     pub large_folders: Vec<LargeFolder>,
 }
 
@@ -81,6 +97,8 @@ impl StorageAnalysis {
                     bytes: 0,
                 })
                 .collect(),
+            extensions: Vec::new(),
+            largest_files: Vec::new(),
             large_folders: Vec::new(),
         }
     }
@@ -133,6 +151,19 @@ impl StorageStore {
                      PRIMARY KEY (run_id, category)
                  );
                  CREATE TABLE IF NOT EXISTS analysis_folders (
+                     run_id INTEGER NOT NULL REFERENCES analysis_runs(id) ON DELETE CASCADE,
+                     path TEXT NOT NULL,
+                     bytes INTEGER NOT NULL,
+                     PRIMARY KEY (run_id, path)
+                 );
+                 CREATE TABLE IF NOT EXISTS analysis_extensions (
+                     run_id INTEGER NOT NULL REFERENCES analysis_runs(id) ON DELETE CASCADE,
+                     extension TEXT NOT NULL,
+                     file_count INTEGER NOT NULL,
+                     bytes INTEGER NOT NULL,
+                     PRIMARY KEY (run_id, extension)
+                 );
+                 CREATE TABLE IF NOT EXISTS analysis_largest_files (
                      run_id INTEGER NOT NULL REFERENCES analysis_runs(id) ON DELETE CASCADE,
                      path TEXT NOT NULL,
                      bytes INTEGER NOT NULL,
@@ -339,6 +370,33 @@ impl StorageStore {
                 )
                 .map_err(|error| error.to_string())?;
         }
+        for extension in &analysis.extensions {
+            transaction
+                .execute(
+                    "INSERT INTO analysis_extensions (run_id, extension, file_count, bytes)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        run_id,
+                        extension.extension.as_deref().unwrap_or_default(),
+                        to_sql_integer(extension.file_count)?,
+                        to_sql_integer(extension.bytes)?
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        for file in &analysis.largest_files {
+            transaction
+                .execute(
+                    "INSERT INTO analysis_largest_files (run_id, path, bytes)
+                     VALUES (?1, ?2, ?3)",
+                    params![
+                        run_id,
+                        file.path.to_string_lossy().into_owned(),
+                        to_sql_integer(file.bytes)?
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+        }
         transaction.commit().map_err(|error| error.to_string())
     }
 
@@ -361,6 +419,8 @@ impl StorageStore {
             total_bytes: from_sql_integer(row.get(3).map_err(|error| error.to_string())?)?,
             skipped_directories: from_sql_integer(row.get(4).map_err(|error| error.to_string())?)?,
             categories: Vec::new(),
+            extensions: Vec::new(),
+            largest_files: Vec::new(),
             large_folders: Vec::new(),
         };
         drop(rows);
@@ -391,6 +451,51 @@ impl StorageStore {
             }
         }
         drop(categories);
+
+        let mut extensions = connection
+            .prepare(
+                "SELECT extension, file_count, bytes FROM analysis_extensions
+                 WHERE run_id = ?1 ORDER BY bytes DESC, extension",
+            )
+            .map_err(|error| error.to_string())?;
+        let extension_rows = extensions
+            .query_map([run_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in extension_rows {
+            let (extension, file_count, bytes) = row.map_err(|error| error.to_string())?;
+            analysis.extensions.push(ExtensionUsage {
+                extension: (!extension.is_empty()).then_some(extension),
+                file_count: from_sql_integer(file_count)?,
+                bytes: from_sql_integer(bytes)?,
+            });
+        }
+        drop(extensions);
+
+        let mut largest_files = connection
+            .prepare(
+                "SELECT path, bytes FROM analysis_largest_files
+                 WHERE run_id = ?1 ORDER BY bytes DESC, path",
+            )
+            .map_err(|error| error.to_string())?;
+        let file_rows = largest_files
+            .query_map([run_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in file_rows {
+            let (path, bytes) = row.map_err(|error| error.to_string())?;
+            analysis.largest_files.push(LargeFile {
+                path: PathBuf::from(path),
+                bytes: from_sql_integer(bytes)?,
+            });
+        }
+        drop(largest_files);
 
         let mut folders = connection
             .prepare(
@@ -428,6 +533,7 @@ pub fn analyze_roots(roots: &[PathBuf]) -> StorageAnalysis {
         .iter()
         .map(|&category| (category, (0_u64, 0_u64)))
         .collect::<BTreeMap<_, _>>();
+    let mut extension_totals = BTreeMap::<Option<String>, (u64, u64)>::new();
     let mut folder_totals = BTreeMap::<PathBuf, u64>::new();
 
     for root in roots {
@@ -477,6 +583,20 @@ pub fn analyze_roots(roots: &[PathBuf]) -> StorageAnalysis {
                     *count += 1;
                     *total = total.saturating_add(bytes);
                 }
+                let extension = path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .map(str::to_lowercase);
+                let (count, total) = extension_totals.entry(extension).or_default();
+                *count += 1;
+                *total = total.saturating_add(bytes);
+                track_largest_file(
+                    &mut analysis.largest_files,
+                    LargeFile {
+                        path: path.clone(),
+                        bytes,
+                    },
+                );
                 if let Some(folder) = &top_folder {
                     let total = folder_totals.entry(folder.clone()).or_default();
                     *total = total.saturating_add(bytes);
@@ -496,6 +616,20 @@ pub fn analyze_roots(roots: &[PathBuf]) -> StorageAnalysis {
             }
         })
         .collect();
+    analysis.extensions = extension_totals
+        .into_iter()
+        .map(|(extension, (file_count, bytes))| ExtensionUsage {
+            extension,
+            file_count,
+            bytes,
+        })
+        .collect();
+    analysis.extensions.sort_by(|left, right| {
+        right
+            .bytes
+            .cmp(&left.bytes)
+            .then_with(|| left.extension.cmp(&right.extension))
+    });
     analysis.large_folders = folder_totals
         .into_iter()
         .map(|(path, bytes)| LargeFolder { path, bytes })
@@ -505,6 +639,17 @@ pub fn analyze_roots(roots: &[PathBuf]) -> StorageAnalysis {
         .sort_by_key(|folder| std::cmp::Reverse(folder.bytes));
     analysis.large_folders.truncate(8);
     analysis
+}
+
+fn track_largest_file(files: &mut Vec<LargeFile>, candidate: LargeFile) {
+    files.push(candidate);
+    files.sort_by(|left, right| {
+        right
+            .bytes
+            .cmp(&left.bytes)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    files.truncate(MAX_LARGEST_FILES);
 }
 
 #[cfg(test)]
@@ -522,6 +667,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("app.rs"), [0_u8; 10]).unwrap();
         std::fs::write(folder.join("notes.txt"), [0_u8; 5]).unwrap();
+        std::fs::write(folder.join("summary.TXT"), [0_u8; 2]).unwrap();
         std::fs::write(root.join("photo.png"), [0_u8; 20]).unwrap();
 
         let analysis = analyze_roots(std::slice::from_ref(&root));
@@ -536,12 +682,30 @@ mod tests {
             .find(|usage| usage.category == FileCategory::Image)
             .unwrap();
 
-        assert_eq!(analysis.file_count, 3);
-        assert_eq!(analysis.total_bytes, 35);
+        assert_eq!(analysis.file_count, 4);
+        assert_eq!(analysis.total_bytes, 37);
         assert_eq!(code.bytes, 10);
         assert_eq!(images.bytes, 20);
         assert_eq!(analysis.large_folders[0].path, folder);
-        assert_eq!(analysis.large_folders[0].bytes, 15);
+        assert_eq!(analysis.large_folders[0].bytes, 17);
+        let text = analysis
+            .extensions
+            .iter()
+            .find(|usage| usage.extension.as_deref() == Some("txt"))
+            .unwrap();
+        assert_eq!(text.file_count, 2);
+        assert_eq!(text.bytes, 7);
+        assert_eq!(
+            analysis
+                .extensions
+                .iter()
+                .find(|usage| usage.extension.as_deref() == Some("png"))
+                .unwrap()
+                .bytes,
+            20
+        );
+        assert_eq!(analysis.largest_files[0].path, root.join("photo.png"));
+        assert_eq!(analysis.largest_files[0].bytes, 20);
 
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -565,6 +729,22 @@ mod tests {
                 file_count: 2,
                 bytes: 42,
             }],
+            extensions: vec![
+                ExtensionUsage {
+                    extension: Some("txt".to_string()),
+                    file_count: 1,
+                    bytes: 40,
+                },
+                ExtensionUsage {
+                    extension: None,
+                    file_count: 1,
+                    bytes: 2,
+                },
+            ],
+            largest_files: vec![LargeFile {
+                path: PathBuf::from("C:\\Data\\notes.txt"),
+                bytes: 40,
+            }],
             large_folders: vec![LargeFolder {
                 path: PathBuf::from("C:\\Data"),
                 bytes: 42,
@@ -577,6 +757,10 @@ mod tests {
         assert_eq!(restored.total_bytes, analysis.total_bytes);
         assert_eq!(restored.skipped_directories, analysis.skipped_directories);
         assert_eq!(restored.categories[0].bytes, 42);
+        assert_eq!(restored.extensions.len(), 2);
+        assert_eq!(restored.extensions[0].extension.as_deref(), Some("txt"));
+        assert_eq!(restored.extensions[1].extension, None);
+        assert_eq!(restored.largest_files[0].bytes, 40);
         assert_eq!(restored.large_folders[0].bytes, 42);
 
         drop(store);
@@ -629,6 +813,8 @@ mod tests {
                         file_count: 1,
                         bytes,
                     }],
+                    extensions: Vec::new(),
+                    largest_files: Vec::new(),
                     large_folders: vec![LargeFolder {
                         path: PathBuf::from("T:\\Projects"),
                         bytes,

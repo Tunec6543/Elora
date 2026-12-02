@@ -12,7 +12,8 @@ Rather than treating file management as a collection of folders and paths, Elora
 
 - **Disk Overview** — visual representation of available storage devices.
 - **Storage Information** — disk capacity, media type, device name, and file system.
-- **Storage Intelligence** — on-demand background scans with per-drive space maps, file-type breakdowns, and the largest folders.
+- **Storage Intelligence** — on-demand background scans with per-drive space maps, extension-level space breakdowns, the largest files and folders, and shortcuts that prefill Search.
+- **Duplicate File Finder** — an explicit, cancellable scan that verifies same-sized candidates by content and shows duplicate locations and potential space savings without changing files.
 - **Local Storage Database** — SQLite-backed analysis results and periodic drive-capacity snapshots.
 - **Storage Pulse** — 24-hour, 7-day, and 30-day drive-usage trends, fill-rate indicators, category history, and growing-folder comparisons.
 - **Automatic File Labels** — classify file cards by type using their extensions.
@@ -22,7 +23,7 @@ Rather than treating file management as a collection of folders and paths, Elora
 - **Unified Design System** — consistent surfaces, borders, spacing, and terracotta interaction states.
 - **Smooth Motion** — subtle page transitions, navigation and row hover feedback, and animated disk usage.
 - **Native Performance** — built with Rust for efficient resource usage.
-- **Background Operations** — drive scans, directory loading, and file copy, move, and delete work run outside the UI thread.
+- **Background Operations** — drive scans, directory loading, duplicate checks, and file copy, move, and delete work run outside the UI thread.
 - **Adaptive Layout** — interface designed to accommodate different window sizes.
 
 ## Tech Stack
@@ -81,7 +82,8 @@ The interface and functionality may change as the project evolves. Some concepts
 - Show or hide dotfiles and Windows hidden files from Settings.
 - Create, rename, copy, cut, and paste files or folders; confirm deletions and preserve symbolic links.
 - Responsive sidebar and adaptive disk cards.
-- Analyze connected drives in the background; review file categories and largest folders, with results persisted locally.
+- Analyze connected drives in the background; review file categories, extension-level space usage, and the largest files and folders, with shortcuts that prefill Search and results persisted locally.
+- Scan for exact duplicate content in the background; review duplicate paths and estimated recoverable space without deleting files.
 - Track used/free capacity over time, compare category and major-folder sizes across analyses, and view stable, increasing, or rapid-fill indicators.
 
 ### Core requirements for a full file manager

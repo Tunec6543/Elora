@@ -6,6 +6,9 @@ use eframe::egui;
 
 use crate::browser::{Browser, ViewMode};
 use crate::disks::{DiskInfo, load_disks};
+use crate::duplicates::{
+    self, DuplicateMessage, DuplicateProgress, DuplicateReport, DuplicateTask,
+};
 use crate::files;
 use crate::i18n;
 use crate::nav::{NavRequest, Page, Place, default_places};
@@ -31,6 +34,11 @@ pub struct EloraApp {
     storage_analysis: Option<StorageAnalysis>,
     analysis_scan: Option<Receiver<AnalysisResult>>,
     storage_error: Option<String>,
+    duplicate_task: Option<DuplicateTask>,
+    duplicate_progress: DuplicateProgress,
+    duplicate_report: Option<DuplicateReport>,
+    duplicate_error: Option<String>,
+    duplicate_cancel_requested: bool,
     pulse_history: Option<PulseHistory>,
     pulse_history_scan: Option<Receiver<PulseHistoryResult>>,
     pulse_refresh_started: Option<Instant>,
@@ -79,6 +87,11 @@ impl EloraApp {
             storage_analysis,
             analysis_scan: None,
             storage_error,
+            duplicate_task: None,
+            duplicate_progress: DuplicateProgress::default(),
+            duplicate_report: None,
+            duplicate_error: None,
+            duplicate_cancel_requested: false,
             pulse_history: None,
             pulse_history_scan: None,
             pulse_refresh_started: None,
@@ -214,8 +227,54 @@ impl EloraApp {
         }
     }
 
+    fn poll_duplicate_scan(&mut self) {
+        let mut messages = Vec::new();
+        let mut disconnected = false;
+        if let Some(task) = &self.duplicate_task {
+            for _ in 0..16 {
+                match task.try_recv() {
+                    Ok(message) => {
+                        let finished = matches!(message, DuplicateMessage::Finished(_));
+                        messages.push(message);
+                        if finished {
+                            break;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for message in messages {
+            match message {
+                DuplicateMessage::Progress(progress) => self.duplicate_progress = progress,
+                DuplicateMessage::Finished(report) => self.duplicate_report = Some(report),
+            }
+        }
+
+        let joined = self
+            .duplicate_task
+            .as_mut()
+            .and_then(DuplicateTask::join_if_finished);
+        if let Some(joined) = joined {
+            self.duplicate_task = None;
+            self.duplicate_cancel_requested = false;
+            match joined {
+                Ok(()) if disconnected && self.duplicate_report.is_none() => {
+                    self.duplicate_error =
+                        Some("Duplicate scan worker stopped unexpectedly".to_string());
+                }
+                Ok(()) => {}
+                Err(error) => self.duplicate_error = Some(error),
+            }
+        }
+    }
+
     fn start_storage_analysis(&mut self, ctx: &egui::Context) {
-        if self.analysis_scan.is_some() {
+        if self.analysis_scan.is_some() || self.duplicate_task.is_some() {
             return;
         }
         if self.disks.is_empty() {
@@ -240,6 +299,33 @@ impl EloraApp {
             ctx.request_repaint();
         });
         self.analysis_scan = Some(receiver);
+    }
+
+    fn start_duplicate_scan(&mut self, ctx: &egui::Context) {
+        if self.analysis_scan.is_some() || self.duplicate_task.is_some() {
+            return;
+        }
+        if self.disks.is_empty() {
+            self.duplicate_error = Some("No connected drives are available to scan".to_string());
+            return;
+        }
+        let roots = self
+            .disks
+            .iter()
+            .map(|disk| PathBuf::from(&disk.mount_point))
+            .collect();
+        self.duplicate_report = None;
+        self.duplicate_error = None;
+        self.duplicate_progress = DuplicateProgress::default();
+        self.duplicate_cancel_requested = false;
+        self.duplicate_task = Some(duplicates::start(roots, ctx.clone()));
+    }
+
+    fn cancel_duplicate_scan(&mut self) {
+        if let Some(task) = &self.duplicate_task {
+            task.cancel();
+            self.duplicate_cancel_requested = true;
+        }
     }
 
     fn spawn_operation(&mut self, ctx: &egui::Context, directory: PathBuf, job: OperationJob) {
@@ -785,6 +871,7 @@ impl eframe::App for EloraApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_disk_scan();
         self.poll_storage_analysis();
+        self.poll_duplicate_scan();
         self.poll_pulse_history();
         self.poll_operations(ui.ctx());
 
@@ -871,6 +958,12 @@ impl eframe::App for EloraApp {
                                             analysis: self.storage_analysis.as_ref(),
                                             scanning: self.analysis_scan.is_some(),
                                             error: self.storage_error.as_deref(),
+                                            duplicate_scanning: self.duplicate_task.is_some(),
+                                            duplicate_progress: &self.duplicate_progress,
+                                            duplicate_report: self.duplicate_report.as_ref(),
+                                            duplicate_error: self.duplicate_error.as_deref(),
+                                            duplicate_cancel_requested: self
+                                                .duplicate_cancel_requested,
                                             pulse_history: self.pulse_history.as_ref(),
                                             pulse_loading: self.pulse_history_scan.is_some(),
                                             pulse_error: self.pulse_error.as_deref(),
@@ -968,6 +1061,12 @@ impl eframe::App for EloraApp {
             match action {
                 HomeAction::RefreshDrives => self.refresh_disks(),
                 HomeAction::AnalyzeStorage => self.start_storage_analysis(&ctx),
+                HomeAction::FindDuplicates => self.start_duplicate_scan(&ctx),
+                HomeAction::CancelDuplicateScan => self.cancel_duplicate_scan(),
+                HomeAction::Search(preset) => {
+                    self.search.set_preset(preset.query, preset.mode);
+                    self.set_page(Page::Search);
+                }
                 HomeAction::OpenFolder(path) => self.open_folder(path, &ctx),
             }
             changed = true;

@@ -1,6 +1,7 @@
 mod app;
 mod browser;
 mod disks;
+mod duplicates;
 mod files;
 mod format;
 mod i18n;

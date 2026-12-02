@@ -3,10 +3,12 @@ use std::time::{Duration, SystemTime};
 use eframe::egui;
 
 use crate::disks::DiskInfo;
+use crate::duplicates::{DuplicateProgress, DuplicateReport, DuplicateScanPhase};
 use crate::files::FileCategory;
 use crate::format::format_size;
 use crate::i18n::{self, Language};
-use crate::storage::StorageAnalysis;
+use crate::search::filters::SearchMode;
+use crate::storage::{LargeFile, StorageAnalysis};
 use crate::theme::{self, ACCENT, ACCENT_SOFT, CRITICAL, MUTED, TEXT, WARNING};
 
 const CATEGORY_COLORS: [egui::Color32; 7] = [
@@ -19,129 +21,217 @@ const CATEGORY_COLORS: [egui::Color32; 7] = [
     egui::Color32::from_rgb(184, 184, 184),
 ];
 
+pub struct SearchPreset {
+    pub query: String,
+    pub mode: SearchMode,
+}
+
+pub enum StorageIntelligenceAction {
+    Analyze,
+    FindDuplicates,
+    CancelDuplicateScan,
+    Search(SearchPreset),
+    OpenDuplicateFolder(std::path::PathBuf),
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     disks: &[DiskInfo],
     analysis: Option<&StorageAnalysis>,
     scanning: bool,
     error: Option<&str>,
+    duplicate_scanning: bool,
+    duplicate_progress: &DuplicateProgress,
+    duplicate_report: Option<&DuplicateReport>,
+    duplicate_error: Option<&str>,
+    duplicate_cancel_requested: bool,
     language: Language,
-) -> bool {
+) -> Option<StorageIntelligenceAction> {
     let mut analyze = false;
+    let mut find_duplicates = false;
+    let mut cancel_duplicate_scan = false;
+    let mut search_preset = None;
+    let mut open_duplicate_folder = None;
     theme::surface_frame(egui::Margin::same(20))
         .stroke(egui::Stroke::new(
             1.0,
             theme::BORDER.lerp_to_gamma(ACCENT, 0.24),
         ))
         .show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(i18n::text(
-                        language,
-                        "Storage intelligence",
-                        "Анализ хранилища",
-                    ))
-                    .size(theme::SECTION_TITLE_SIZE)
-                    .strong()
-                    .color(TEXT),
-                );
-                ui.label(
-                    egui::RichText::new(i18n::text(
-                        language,
-                        "Space map, file categories, and the largest folders",
-                        "Карта места, категории файлов и самые большие папки",
-                    ))
-                    .size(theme::META_TEXT_SIZE)
-                    .color(MUTED),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let button_label = if scanning {
-                    i18n::text(language, "Analyzing…", "Анализ…")
-                } else {
-                    i18n::text(language, "Analyze storage", "Анализировать")
-                };
-                analyze = ui
-                    .add_enabled(
-                        !scanning && !disks.is_empty(),
-                        egui::Button::new(
-                            egui::RichText::new(button_label).color(egui::Color32::WHITE),
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(i18n::text(
+                            language,
+                            "Storage intelligence",
+                            "Анализ хранилища",
+                        ))
+                        .size(theme::SECTION_TITLE_SIZE)
+                        .strong()
+                        .color(TEXT),
+                    );
+                    ui.label(
+                        egui::RichText::new(i18n::text(
+                            language,
+                            "Space map, file types, largest files, and folders",
+                            "Карта места, типы файлов, крупные файлы и папки",
+                        ))
+                        .size(theme::META_TEXT_SIZE)
+                        .color(MUTED),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if duplicate_scanning {
+                        let label = if duplicate_cancel_requested {
+                            i18n::text(language, "Cancelling…", "Отмена…")
+                        } else {
+                            i18n::text(language, "Cancel scan", "Отменить сканирование")
+                        };
+                        cancel_duplicate_scan = ui
+                            .add_enabled(
+                                !duplicate_cancel_requested,
+                                egui::Button::new(label),
+                            )
+                            .clicked();
+                    } else {
+                        find_duplicates = ui
+                            .add_enabled(
+                                !scanning && !disks.is_empty(),
+                                egui::Button::new(i18n::text(
+                                    language,
+                                    "Find duplicates",
+                                    "Найти дубликаты",
+                                )),
+                            )
+                            .clicked();
+                    }
+                    let button_label = if scanning {
+                        i18n::text(language, "Analyzing…", "Анализ…")
+                    } else {
+                        i18n::text(language, "Analyze storage", "Анализировать")
+                    };
+                    analyze = ui
+                        .add_enabled(
+                            !scanning && !duplicate_scanning && !disks.is_empty(),
+                            egui::Button::new(
+                                egui::RichText::new(button_label).color(egui::Color32::WHITE),
+                            )
+                            .fill(ACCENT)
+                            .stroke(egui::Stroke::NONE),
                         )
-                        .fill(ACCENT)
-                        .stroke(egui::Stroke::NONE),
-                    )
-                    .on_disabled_hover_text(i18n::text(
-                        language,
-                        "Connect a drive before analyzing storage.",
-                        "Подключите диск перед анализом хранилища.",
-                    ))
-                    .clicked();
+                        .on_disabled_hover_text(i18n::text(
+                            language,
+                            "Connect a drive before analyzing storage.",
+                            "Подключите диск перед анализом хранилища.",
+                        ))
+                        .clicked();
+                });
             });
+
+            ui.add_space(16.0);
+            drive_map(ui, disks, language);
+            ui.add_space(18.0);
+
+            if let Some(error) = error {
+                theme::notice(
+                    ui,
+                    &format!(
+                        "{}: {error}",
+                        i18n::text(language, "Storage error", "Ошибка хранилища")
+                    ),
+                    CRITICAL,
+                );
+                ui.add_space(8.0);
+            }
+
+            if scanning {
+                theme::loading_notice(
+                    ui,
+                    i18n::text(
+                        language,
+                        "Analysis running in the background. Previous results remain available.",
+                        "Анализ выполняется в фоне. Предыдущие результаты доступны.",
+                    ),
+                );
+                ui.add_space(8.0);
+            }
+
+            match analysis {
+                Some(analysis) => {
+                    analysis_summary(ui, analysis, language);
+                    ui.add_space(14.0);
+                    category_map(ui, analysis, language);
+                    ui.add_space(16.0);
+                    if analysis.file_count > 0
+                        && analysis.extensions.is_empty()
+                        && analysis.largest_files.is_empty()
+                    {
+                        theme::notice(
+                            ui,
+                            i18n::text(
+                                language,
+                                "Re-analyze storage to see file types and largest files.",
+                                "Повторите анализ, чтобы увидеть типы файлов и самые большие файлы.",
+                            ),
+                            WARNING,
+                        );
+                    } else {
+                        search_preset = extension_breakdown(ui, analysis, language);
+                        ui.add_space(16.0);
+                        let file_search = largest_files(ui, analysis, language);
+                        if search_preset.is_none() {
+                            search_preset = file_search;
+                        }
+                    }
+                    ui.add_space(16.0);
+                    largest_folders(ui, analysis, language);
+                }
+                None if scanning => {}
+                None if disks.is_empty() => {
+                    theme::notice(
+                        ui,
+                        i18n::text(
+                            language,
+                            "Connect a drive to run a storage analysis.",
+                            "Подключите диск, чтобы запустить анализ хранилища.",
+                        ),
+                        MUTED,
+                    );
+                }
+                None => {
+                    theme::notice(
+                        ui,
+                        i18n::text(
+                            language,
+                            "Run an analysis to see file types, largest files, and folders.",
+                            "Запустите анализ, чтобы увидеть типы файлов, крупные файлы и папки.",
+                        ),
+                        MUTED,
+                    );
+                }
+            }
+            ui.add_space(16.0);
+            open_duplicate_folder = duplicate_scan_panel(
+                ui,
+                duplicate_scanning,
+                duplicate_progress,
+                duplicate_report,
+                duplicate_error,
+                duplicate_cancel_requested,
+                language,
+            );
         });
-
-        ui.add_space(16.0);
-        drive_map(ui, disks, language);
-        ui.add_space(18.0);
-
-        if let Some(error) = error {
-            theme::notice(
-                ui,
-                &format!(
-                    "{}: {error}",
-                    i18n::text(language, "Storage error", "Ошибка хранилища")
-                ),
-                CRITICAL,
-            );
-            ui.add_space(8.0);
-        }
-
-        if scanning {
-            theme::loading_notice(
-                ui,
-                i18n::text(
-                    language,
-                    "Analysis running in the background. Previous results remain available.",
-                    "Анализ выполняется в фоне. Предыдущие результаты доступны.",
-                ),
-            );
-            ui.add_space(8.0);
-        }
-
-        match analysis {
-            Some(analysis) => {
-                analysis_summary(ui, analysis, language);
-                ui.add_space(14.0);
-                category_map(ui, analysis, language);
-                ui.add_space(16.0);
-                largest_folders(ui, analysis, language);
-            }
-            None if scanning => {}
-            None if disks.is_empty() => {
-                theme::notice(
-                    ui,
-                    i18n::text(
-                        language,
-                        "Connect a drive to run a storage analysis.",
-                        "Подключите диск, чтобы запустить анализ хранилища.",
-                    ),
-                    MUTED,
-                );
-            }
-            None => {
-                theme::notice(
-                    ui,
-                    i18n::text(
-                        language,
-                        "Run an analysis to see file categories and the largest folders.",
-                        "Запустите анализ, чтобы увидеть категории файлов и самые большие папки.",
-                    ),
-                    MUTED,
-                );
-            }
-        }
-    });
-    analyze
+    if analyze {
+        Some(StorageIntelligenceAction::Analyze)
+    } else if find_duplicates {
+        Some(StorageIntelligenceAction::FindDuplicates)
+    } else if cancel_duplicate_scan {
+        Some(StorageIntelligenceAction::CancelDuplicateScan)
+    } else if let Some(path) = open_duplicate_folder {
+        Some(StorageIntelligenceAction::OpenDuplicateFolder(path))
+    } else {
+        search_preset.map(StorageIntelligenceAction::Search)
+    }
 }
 
 fn drive_map(ui: &mut egui::Ui, disks: &[DiskInfo], language: Language) {
@@ -332,6 +422,367 @@ fn category_map(ui: &mut egui::Ui, analysis: &StorageAnalysis, language: Languag
             });
         }
     });
+}
+
+fn extension_breakdown(
+    ui: &mut egui::Ui,
+    analysis: &StorageAnalysis,
+    language: Language,
+) -> Option<SearchPreset> {
+    ui.label(
+        egui::RichText::new(i18n::text(
+            language,
+            "Top file types by space",
+            "Типы файлов с наибольшим объёмом",
+        ))
+        .size(theme::META_TEXT_SIZE)
+        .strong()
+        .color(MUTED),
+    );
+    ui.add_space(5.0);
+    if analysis.extensions.is_empty() {
+        theme::notice(
+            ui,
+            i18n::text(language, "No file types found.", "Типы файлов не найдены."),
+            MUTED,
+        );
+        return None;
+    }
+
+    let mut search_preset = None;
+    for usage in analysis.extensions.iter().take(8) {
+        let share = if analysis.total_bytes == 0 {
+            0.0
+        } else {
+            usage.bytes as f64 / analysis.total_bytes as f64
+        };
+        ui.horizontal(|ui| {
+            if let Some(extension) = &usage.extension {
+                if ui
+                    .small_button(format!(".{extension}"))
+                    .on_hover_text(i18n::text(
+                        language,
+                        "Search for this file type",
+                        "Искать файлы этого типа",
+                    ))
+                    .clicked()
+                {
+                    search_preset = Some(SearchPreset {
+                        query: extension.clone(),
+                        mode: SearchMode::Extension,
+                    });
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new(i18n::text(language, "No extension", "Без расширения"))
+                        .color(TEXT),
+                );
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} {}",
+                    usage.file_count,
+                    i18n::text(language, "files", "файлов")
+                ))
+                .size(10.0)
+                .color(MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · {:.0}%",
+                        format_size(usage.bytes),
+                        share * 100.0
+                    ))
+                    .strong()
+                    .color(ACCENT),
+                );
+            });
+        });
+        ui.add(
+            egui::ProgressBar::new((share as f32).clamp(0.0, 1.0))
+                .desired_height(4.0)
+                .fill(ACCENT),
+        );
+        ui.add_space(5.0);
+    }
+    search_preset
+}
+
+fn largest_files(
+    ui: &mut egui::Ui,
+    analysis: &StorageAnalysis,
+    language: Language,
+) -> Option<SearchPreset> {
+    ui.label(
+        egui::RichText::new(i18n::text(language, "Largest files", "Самые большие файлы"))
+            .size(theme::META_TEXT_SIZE)
+            .strong()
+            .color(MUTED),
+    );
+    ui.add_space(5.0);
+    if analysis.largest_files.is_empty() {
+        theme::notice(
+            ui,
+            i18n::text(language, "No files found.", "Файлы не найдены."),
+            MUTED,
+        );
+        return None;
+    }
+
+    let mut search_preset = None;
+    for file in &analysis.largest_files {
+        largest_file_row(ui, file, &mut search_preset);
+    }
+    search_preset
+}
+
+fn largest_file_row(ui: &mut egui::Ui, file: &LargeFile, search_preset: &mut Option<SearchPreset>) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            let name = file
+                .path
+                .file_name()
+                .unwrap_or_else(|| file.path.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            if ui
+                .link(&name)
+                .on_hover_text(file.path.display().to_string())
+                .clicked()
+            {
+                *search_preset = Some(SearchPreset {
+                    query: name,
+                    mode: SearchMode::Name,
+                });
+            }
+            if let Some(parent) = file.path.parent() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(parent.display().to_string())
+                            .size(10.0)
+                            .color(MUTED),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(parent.display().to_string());
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(format_size(file.bytes))
+                    .strong()
+                    .color(ACCENT),
+            );
+        });
+    });
+}
+
+fn duplicate_scan_panel(
+    ui: &mut egui::Ui,
+    scanning: bool,
+    progress: &DuplicateProgress,
+    report: Option<&DuplicateReport>,
+    error: Option<&str>,
+    cancel_requested: bool,
+    language: Language,
+) -> Option<std::path::PathBuf> {
+    ui.label(
+        egui::RichText::new(i18n::text(language, "Identical files", "Одинаковые файлы"))
+            .size(theme::META_TEXT_SIZE)
+            .strong()
+            .color(MUTED),
+    );
+    ui.add_space(5.0);
+
+    if let Some(error) = error {
+        theme::notice(
+            ui,
+            &format!(
+                "{}: {error}",
+                i18n::text(language, "Duplicate scan error", "Ошибка поиска дубликатов")
+            ),
+            CRITICAL,
+        );
+        ui.add_space(6.0);
+    }
+
+    if scanning {
+        let message = if cancel_requested {
+            i18n::text(
+                language,
+                "Cancelling duplicate scan…",
+                "Отмена поиска дубликатов…",
+            )
+            .to_string()
+        } else {
+            match progress.phase {
+                DuplicateScanPhase::Counting => format!(
+                    "{}: {}",
+                    i18n::text(
+                        language,
+                        "Finding same-size candidates",
+                        "Поиск файлов одного размера"
+                    ),
+                    progress.visited_files
+                ),
+                DuplicateScanPhase::Comparing => format!(
+                    "{}: {} / {}",
+                    i18n::text(
+                        language,
+                        "Checking candidate files",
+                        "Проверка файлов-кандидатов"
+                    ),
+                    progress.checked_candidate_files,
+                    progress.candidate_files
+                ),
+            }
+        };
+        theme::loading_notice(ui, &message);
+        return None;
+    }
+
+    let Some(report) = report else {
+        theme::notice(
+            ui,
+            i18n::text(
+                language,
+                "Run a duplicate scan to find identical files.",
+                "Запустите поиск, чтобы найти одинаковые файлы.",
+            ),
+            MUTED,
+        );
+        return None;
+    };
+
+    if report.cancelled {
+        theme::notice(
+            ui,
+            i18n::text(
+                language,
+                "Scan cancelled; displayed matches may be incomplete.",
+                "Сканирование отменено; список совпадений может быть неполным.",
+            ),
+            WARNING,
+        );
+        ui.add_space(6.0);
+    }
+    if report.truncated {
+        theme::notice(
+            ui,
+            i18n::text(
+                language,
+                "Candidate limit reached; results may be incomplete.",
+                "Достигнут лимит файлов-кандидатов; результаты могут быть неполными.",
+            ),
+            WARNING,
+        );
+        ui.add_space(6.0);
+    }
+    if report.read_errors > 0 {
+        theme::notice(
+            ui,
+            &format!(
+                "{}: {}",
+                i18n::text(language, "Read errors", "Ошибок чтения"),
+                report.read_errors
+            ),
+            WARNING,
+        );
+        ui.add_space(6.0);
+    }
+
+    if report.groups.is_empty() {
+        theme::notice(
+            ui,
+            i18n::text(
+                language,
+                "No identical files found.",
+                "Одинаковые файлы не найдены.",
+            ),
+            MUTED,
+        );
+        return None;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        metric(
+            ui,
+            i18n::text(language, "Duplicate groups", "Группы дубликатов"),
+            report.groups.len().to_string(),
+        );
+        ui.add_space(18.0);
+        metric(
+            ui,
+            i18n::text(language, "Duplicate files", "Файлы-дубликаты"),
+            report.duplicate_file_count().to_string(),
+        );
+        ui.add_space(18.0);
+        metric(
+            ui,
+            i18n::text(language, "Potential space", "Возможная экономия"),
+            format_size(report.reclaimable_bytes()),
+        );
+    });
+    ui.label(
+        egui::RichText::new(i18n::text(
+            language,
+            "Estimate assumes separate copies; hard links aren't distinguished. No files are changed.",
+            "Оценка предполагает отдельные копии; жёсткие ссылки не различаются. Файлы не изменяются.",
+        ))
+        .size(10.0)
+        .color(MUTED),
+    );
+    ui.add_space(8.0);
+
+    let visible_groups = report.groups.len().min(8);
+    let mut open_folder = None;
+    for (index, group) in report.groups.iter().take(visible_groups).enumerate() {
+        let title = format!(
+            "{} · {} each · {}",
+            group.files.len(),
+            format_size(group.size),
+            format_size(group.reclaimable_bytes())
+        );
+        ui.collapsing(title, |ui| {
+            for path in &group.files {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(path.display().to_string()).color(TEXT),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(path.display().to_string());
+                    let folder = path
+                        .parent()
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or_else(|| path.clone());
+                    if ui
+                        .small_button(i18n::text(language, "Open folder", "Открыть папку"))
+                        .clicked()
+                    {
+                        open_folder = Some(folder);
+                    }
+                });
+            }
+        });
+        if index + 1 < visible_groups {
+            ui.add_space(3.0);
+        }
+    }
+    if report.groups.len() > visible_groups {
+        ui.label(
+            egui::RichText::new(format!(
+                "{}: {}",
+                i18n::text(language, "More duplicate groups", "Других групп дубликатов"),
+                report.groups.len() - visible_groups
+            ))
+            .size(10.0)
+            .color(MUTED),
+        );
+    }
+    open_folder
 }
 
 fn ordered_categories(analysis: &StorageAnalysis) -> Vec<&crate::storage::CategoryUsage> {

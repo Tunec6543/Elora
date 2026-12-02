@@ -113,6 +113,12 @@ impl SearchPageState {
             .collect()
     }
 
+    pub fn set_preset(&mut self, query: String, mode: SearchMode) {
+        self.query = query;
+        self.mode = mode;
+        self.query_changed();
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context, language: Language, disks: &[DiskInfo]) {
         if self.task.is_none() {
             return;
@@ -1005,7 +1011,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("old-match.txt"), "").unwrap();
-        std::fs::write(directory.join("new-match.txt"), "").unwrap();
+        std::fs::write(directory.join("new-match.log"), "").unwrap();
         for index in 0..2_000 {
             std::fs::write(directory.join(format!("filler-{index}.dat")), "").unwrap();
         }
@@ -1016,8 +1022,7 @@ mod tests {
         state.query = "old".to_string();
         state.selected_drives.insert(directory.clone());
         state.start(&drives, &ctx, Language::English);
-        state.query = "new".to_string();
-        state.query_changed();
+        state.set_preset("log".to_string(), SearchMode::Extension);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while state.is_running() && std::time::Instant::now() < deadline {
@@ -1028,7 +1033,7 @@ mod tests {
         assert!(state.report.is_some());
         assert_eq!(state.matched_count, 1);
         assert_eq!(state.results.len(), 1);
-        assert_eq!(state.results[0].name, "new-match.txt");
+        assert_eq!(state.results[0].name, "new-match.log");
 
         std::fs::remove_dir_all(directory).unwrap();
     }

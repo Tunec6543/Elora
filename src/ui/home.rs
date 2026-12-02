@@ -4,6 +4,7 @@ use chrono::Timelike;
 use eframe::egui;
 
 use crate::disks::DiskInfo;
+use crate::duplicates::{DuplicateProgress, DuplicateReport};
 use crate::i18n::{self, Language};
 use crate::nav::Place;
 use crate::storage::{PulseHistory, StorageAnalysis};
@@ -19,6 +20,9 @@ use crate::ui::storage_intelligence;
 pub enum HomeAction {
     RefreshDrives,
     AnalyzeStorage,
+    FindDuplicates,
+    CancelDuplicateScan,
+    Search(crate::ui::storage_intelligence::SearchPreset),
     OpenFolder(PathBuf),
 }
 
@@ -26,6 +30,11 @@ pub struct StorageState<'a> {
     pub analysis: Option<&'a StorageAnalysis>,
     pub scanning: bool,
     pub error: Option<&'a str>,
+    pub duplicate_scanning: bool,
+    pub duplicate_progress: &'a DuplicateProgress,
+    pub duplicate_report: Option<&'a DuplicateReport>,
+    pub duplicate_error: Option<&'a str>,
+    pub duplicate_cancel_requested: bool,
     pub pulse_history: Option<&'a PulseHistory>,
     pub pulse_loading: bool,
     pub pulse_error: Option<&'a str>,
@@ -48,15 +57,36 @@ pub fn show(
         header(ui, disks, drive_scanning, error, language);
         ui.add_space(18.0);
 
-        if storage_intelligence::show(
+        if let Some(storage_action) = storage_intelligence::show(
             ui,
             disks,
             storage.analysis,
             storage.scanning,
             storage.error,
+            storage.duplicate_scanning,
+            storage.duplicate_progress,
+            storage.duplicate_report,
+            storage.duplicate_error,
+            storage.duplicate_cancel_requested,
             language,
         ) {
-            action = Some(HomeAction::AnalyzeStorage);
+            action = Some(match storage_action {
+                storage_intelligence::StorageIntelligenceAction::Analyze => {
+                    HomeAction::AnalyzeStorage
+                }
+                storage_intelligence::StorageIntelligenceAction::FindDuplicates => {
+                    HomeAction::FindDuplicates
+                }
+                storage_intelligence::StorageIntelligenceAction::CancelDuplicateScan => {
+                    HomeAction::CancelDuplicateScan
+                }
+                storage_intelligence::StorageIntelligenceAction::OpenDuplicateFolder(path) => {
+                    HomeAction::OpenFolder(path)
+                }
+                storage_intelligence::StorageIntelligenceAction::Search(preset) => {
+                    HomeAction::Search(preset)
+                }
+            });
         }
         ui.add_space(14.0);
 
