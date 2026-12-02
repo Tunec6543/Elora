@@ -1,22 +1,34 @@
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::browser::{Browser, ViewMode};
-use crate::disks::{DiskInfo, DiskStatisticsScanner, load_disks};
+use crate::disks::{DiskInfo, load_disks};
 use crate::files;
 use crate::i18n;
 use crate::nav::{NavRequest, Page, Place, default_places};
 use crate::preferences::Preferences;
+use crate::storage::{self, StorageAnalysis, StorageStore};
 use crate::theme::{self, BACKGROUND};
+use crate::ui::drives::{self, DrivesAction, DrivesState};
 use crate::ui::folder::{self, FolderAction};
 use crate::ui::home::{self, HomeAction};
 use crate::ui::{file_icon::FileIconCache, placeholder, settings, sidebar};
 
+type OperationResult = (PathBuf, Result<(String, Option<PathBuf>), String>);
+type OperationJob = Box<dyn FnOnce() -> Result<(String, Option<PathBuf>), String> + Send>;
+type AnalysisResult = Result<(StorageAnalysis, Result<(), String>), String>;
+
 pub struct EloraApp {
     disks: Vec<DiskInfo>,
-    disk_statistics: DiskStatisticsScanner,
+    disk_scan: Option<Receiver<Result<Vec<DiskInfo>, String>>>,
+    storage_store: Option<StorageStore>,
+    storage_analysis: Option<StorageAnalysis>,
+    analysis_scan: Option<Receiver<AnalysisResult>>,
+    storage_error: Option<String>,
+    operations: Vec<Receiver<OperationResult>>,
     file_icons: FileIconCache,
     error: Option<String>,
     last_scan: Instant,
@@ -25,35 +37,53 @@ pub struct EloraApp {
     places: Vec<Place>,
     preferences: Preferences,
     preferences_error: Option<String>,
+    preferences_recovery: bool,
     page_transition_started: Instant,
+    drives_state: DrivesState,
 }
 
 impl EloraApp {
     pub fn new() -> Self {
-        let (disks, error) = match load_disks() {
-            Ok(disks) => (disks, None),
-            Err(error) => (Vec::new(), Some(error)),
+        let (disk_sender, disk_scan) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = disk_sender.send(load_disks());
+        });
+        let (storage_store, storage_analysis, storage_error) = match StorageStore::open_default() {
+            Ok(store) => match store.load_latest_analysis() {
+                Ok(analysis) => (Some(store), analysis, None),
+                Err(error) => (Some(store), None, Some(error)),
+            },
+            Err(error) => (None, None, Some(error)),
         };
-        let (preferences, preferences_error) = match Preferences::load() {
-            Ok(preferences) => (preferences, None),
-            Err(error) => (Preferences::default(), Some(error.to_string())),
-        };
-        let mut disk_statistics = DiskStatisticsScanner::new();
-        disk_statistics.sync_disks(&disks, false);
+        let (preferences, preferences_error, preferences_recovery) =
+            match Preferences::load_recovering() {
+                Ok((preferences, warning)) => {
+                    let recovered = warning.is_some();
+                    (preferences, warning, recovered)
+                }
+                Err(error) => (Preferences::default(), Some(error.to_string()), false),
+            };
         let file_icons = FileIconCache::new();
 
         Self {
-            disks,
-            disk_statistics,
+            disks: Vec::new(),
+            disk_scan: Some(disk_scan),
+            storage_store,
+            storage_analysis,
+            analysis_scan: None,
+            storage_error,
+            operations: Vec::new(),
             file_icons,
-            error,
+            error: None,
             last_scan: Instant::now(),
             page: Page::Home,
             browser: None,
             places: default_places(),
             preferences,
             preferences_error,
+            preferences_recovery,
             page_transition_started: Instant::now(),
+            drives_state: DrivesState::default(),
         }
     }
 
@@ -64,18 +94,153 @@ impl EloraApp {
         }
     }
 
-    fn refresh_disks(&mut self, refresh_file_statistics: bool) {
+    fn refresh_disks(&mut self) {
+        if self.disk_scan.is_some() {
+            return;
+        }
         self.last_scan = Instant::now();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(load_disks());
+        });
+        self.disk_scan = Some(receiver);
+    }
 
-        match load_disks() {
-            Ok(disks) => {
-                self.disk_statistics
-                    .sync_disks(&disks, refresh_file_statistics);
-                self.disks = disks;
-                self.error = None;
+    fn poll_disk_scan(&mut self) {
+        let result = match &self.disk_scan {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("Drive scan worker stopped unexpectedly".to_string()))
+                }
+            },
+            None => None,
+        };
+        if let Some(result) = result {
+            self.disk_scan = None;
+            self.last_scan = Instant::now();
+            match result {
+                Ok(disks) => {
+                    self.disks = disks;
+                    self.error = None;
+                    if let Some(store) = &self.storage_store {
+                        for disk in &self.disks {
+                            if let Err(error) = store.record_drive_snapshot(
+                                &disk.mount_point,
+                                disk.total,
+                                disk.available,
+                            ) {
+                                self.storage_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(error) => self.error = Some(error),
             }
-            Err(error) => {
-                self.error = Some(error);
+        }
+    }
+
+    fn start_storage_analysis(&mut self, ctx: &egui::Context) {
+        if self.analysis_scan.is_some() {
+            return;
+        }
+        if self.disks.is_empty() {
+            self.storage_error = Some("No connected drives are available to analyze".to_string());
+            return;
+        }
+        let Some(store) = self.storage_store.clone() else {
+            self.storage_error = Some("Storage database is unavailable".to_string());
+            return;
+        };
+        let roots: Vec<PathBuf> = self
+            .disks
+            .iter()
+            .map(|disk| PathBuf::from(&disk.mount_point))
+            .collect();
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let analysis = storage::analyze_roots(&roots);
+            let save_result = store.save_analysis(&analysis);
+            let _ = sender.send(Ok((analysis, save_result)));
+            ctx.request_repaint();
+        });
+        self.analysis_scan = Some(receiver);
+    }
+
+    fn poll_storage_analysis(&mut self) {
+        let result = match &self.analysis_scan {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("Storage analysis worker stopped unexpectedly".into()))
+                }
+            },
+            None => None,
+        };
+        if let Some(result) = result {
+            self.analysis_scan = None;
+            match result {
+                Ok((analysis, save_result)) => {
+                    self.storage_analysis = Some(analysis);
+                    match save_result {
+                        Ok(()) => self.storage_error = None,
+                        Err(error) => self.storage_error = Some(error),
+                    }
+                }
+                Err(error) => self.storage_error = Some(error),
+            }
+        }
+    }
+
+    fn spawn_operation(&mut self, ctx: &egui::Context, directory: PathBuf, job: OperationJob) {
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send((directory, job()));
+            ctx.request_repaint();
+        });
+        self.operations.push(receiver);
+    }
+
+    fn poll_operations(&mut self, ctx: &egui::Context) {
+        let mut completed = Vec::new();
+        let mut index = 0;
+        while index < self.operations.len() {
+            match self.operations[index].try_recv() {
+                Ok(result) => {
+                    completed.push(result);
+                    self.operations.remove(index);
+                }
+                Err(TryRecvError::Empty) => index += 1,
+                Err(TryRecvError::Disconnected) => {
+                    completed.push((
+                        self.browser
+                            .as_ref()
+                            .map(|browser| browser.path.clone())
+                            .unwrap_or_default(),
+                        Err("File operation worker stopped unexpectedly".to_string()),
+                    ));
+                    self.operations.remove(index);
+                }
+            }
+        }
+
+        for (directory, result) in completed {
+            if let Some(browser) = &mut self.browser {
+                if browser.path == directory {
+                    match result {
+                        Ok((message, selected)) => {
+                            browser.status = Some(message);
+                            browser.selected = selected;
+                        }
+                        Err(error) => browser.status = Some(error),
+                    }
+                    browser.refresh(ctx);
+                }
             }
         }
     }
@@ -110,6 +275,7 @@ impl EloraApp {
     }
 
     fn apply_folder_action(&mut self, action: FolderAction, ctx: &egui::Context) {
+        let mut background_job: Option<(PathBuf, OperationJob)> = None;
         if let Some(browser) = &mut self.browser {
             match action {
                 FolderAction::Navigate(path) => browser.navigate(path, ctx),
@@ -186,19 +352,32 @@ impl EloraApp {
                     }
                 }
                 FolderAction::Delete => {
-                    if let Some(path) = browser.selected.clone() {
-                        match files::delete_path(&path) {
-                            Ok(_) => {
-                                browser.selected = None;
-                                browser.status = Some(
-                                    i18n::text(self.preferences.language, "Deleted", "Удалено")
-                                        .to_string(),
-                                );
-                            }
-                            Err(error) => browser.status = Some(error),
-                        }
-                        browser.refresh(ctx);
+                    browser.delete_confirmation = browser.selected.clone();
+                }
+                FolderAction::ConfirmDelete => {
+                    if let Some(path) = browser.delete_confirmation.take() {
+                        let directory = browser.path.clone();
+                        let language = self.preferences.language;
+                        browser.status =
+                            Some(i18n::text(language, "Deleting…", "Удаление…").to_string());
+                        background_job = Some((
+                            directory,
+                            Box::new(move || match files::delete_path(&path) {
+                                Ok(()) => Ok((
+                                    i18n::text(language, "Deleted", "Удалено").to_string(),
+                                    None,
+                                )),
+                                Err(error) => Err(format!(
+                                    "{} {}: {error}",
+                                    i18n::text(language, "Could not delete", "Не удалось удалить"),
+                                    path.display()
+                                )),
+                            }),
+                        ));
                     }
+                }
+                FolderAction::CancelDelete => {
+                    browser.delete_confirmation = None;
                 }
                 FolderAction::Copy => {
                     if let Some(path) = browser.selected.clone() {
@@ -224,73 +403,79 @@ impl EloraApp {
                 }
                 FolderAction::Paste => match browser.clipboard.clone() {
                     Some(crate::browser::Clipboard::Copy(paths)) => {
-                        let mut copied = 0;
-                        let mut error = None;
-                        for path in paths {
-                            match files::copy_path(&path, &browser.path) {
-                                Ok(destination) => {
-                                    copied += 1;
-                                    browser.selected = Some(destination);
-                                }
-                                Err(current) => error = Some(current),
-                            }
-                        }
-                        browser.status = error.or_else(|| {
-                            Some(format!(
-                                "{}: {copied}",
-                                i18n::text(
-                                    self.preferences.language,
-                                    "Pasted items",
-                                    "Вставлено элементов"
-                                )
-                            ))
-                        });
-                        browser.refresh(ctx);
-                    }
-                    Some(crate::browser::Clipboard::Cut(paths)) => {
-                        let mut moved = 0;
-                        let mut error = None;
-                        for path in paths {
-                            if let Some(name) = path.file_name() {
-                                let destination = browser.path.join(name);
-                                if destination != path {
-                                    let destination = if destination.exists() {
-                                        let mut index = 1;
-                                        loop {
-                                            let candidate = browser.path.join(format!(
-                                                "{} ({index})",
-                                                name.to_string_lossy()
-                                            ));
-                                            if !candidate.exists() {
-                                                break candidate;
-                                            }
-                                            index += 1;
+                        let directory = browser.path.clone();
+                        let destination = directory.clone();
+                        let language = self.preferences.language;
+                        browser.status =
+                            Some(i18n::text(language, "Copying…", "Копирование…").to_string());
+                        background_job = Some((
+                            directory,
+                            Box::new(move || {
+                                let mut copied = 0;
+                                let mut selected = None;
+                                let mut errors = Vec::new();
+                                for path in paths {
+                                    match files::copy_path(&path, &destination) {
+                                        Ok(path) => {
+                                            copied += 1;
+                                            selected = Some(path);
                                         }
-                                    } else {
-                                        destination
-                                    };
-                                    match std::fs::rename(&path, &destination) {
-                                        Ok(_) => {
-                                            moved += 1;
-                                            browser.selected = Some(destination);
-                                        }
-                                        Err(current) => error = Some(current.to_string()),
+                                        Err(error) => errors.push(error),
                                     }
                                 }
-                            }
-                        }
+                                if copied == 0 && !errors.is_empty() {
+                                    return Err(errors.join("\n"));
+                                }
+                                let message = format!(
+                                    "{}: {copied}{}",
+                                    i18n::text(language, "Pasted items", "Вставлено элементов"),
+                                    if errors.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("\n{}", errors.join("\n"))
+                                    }
+                                );
+                                Ok((message, selected))
+                            }),
+                        ));
+                    }
+                    Some(crate::browser::Clipboard::Cut(paths)) => {
                         browser.clipboard = None;
-                        browser.status = error.or_else(|| {
-                            Some(format!(
-                                "{}: {moved}",
-                                i18n::text(
-                                    self.preferences.language,
-                                    "Moved items",
-                                    "Перемещено элементов"
-                                )
-                            ))
-                        });
-                        browser.refresh(ctx);
+                        let directory = browser.path.clone();
+                        let destination = directory.clone();
+                        let language = self.preferences.language;
+                        browser.status =
+                            Some(i18n::text(language, "Moving…", "Перемещение…").to_string());
+                        background_job = Some((
+                            directory,
+                            Box::new(move || {
+                                let mut moved = 0;
+                                let mut selected = None;
+                                let mut errors = Vec::new();
+                                for path in paths {
+                                    match files::move_path(&path, &destination) {
+                                        Ok(path) => {
+                                            moved += 1;
+                                            selected = Some(path);
+                                        }
+                                        Err(error) => errors.push(error),
+                                    }
+                                }
+                                if moved == 0 && !errors.is_empty() {
+                                    return Err(errors.join("\n"));
+                                }
+                                let message = format!(
+                                    "{}: {moved}{}",
+                                    i18n::text(language, "Moved items", "Перемещено элементов"),
+                                    if errors.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("\n{}", errors.join("\n"))
+                                    }
+                                );
+                                Ok((message, selected))
+                            }),
+                        ));
                     }
                     None => {
                         browser.status = Some(
@@ -312,6 +497,9 @@ impl EloraApp {
                 }),
             }
         }
+        if let Some((directory, job)) = background_job {
+            self.spawn_operation(ctx, directory, job);
+        }
     }
 }
 
@@ -322,6 +510,15 @@ fn folder_shortcut(ctx: &egui::Context, browser: &Browser) -> Option<FolderActio
 
     let wants_keyboard_input = ctx.egui_wants_keyboard_input();
     ctx.input_mut(|input| {
+        if input.pointer.button_pressed(PointerButton::Extra1) {
+            return Some(FolderAction::Back);
+        }
+        if input.pointer.button_pressed(PointerButton::Extra2) {
+            return Some(FolderAction::Forward);
+        }
+        if wants_keyboard_input {
+            return None;
+        }
         if input.consume_key(Modifiers::CTRL, Key::N) {
             return Some(FolderAction::NewFolder);
         }
@@ -339,15 +536,6 @@ fn folder_shortcut(ctx: &egui::Context, browser: &Browser) -> Option<FolderActio
         }
         if input.consume_key(Modifiers::CTRL, Key::F) {
             return Some(FolderAction::FocusSearch);
-        }
-        if input.pointer.button_pressed(PointerButton::Extra1) {
-            return Some(FolderAction::Back);
-        }
-        if input.pointer.button_pressed(PointerButton::Extra2) {
-            return Some(FolderAction::Forward);
-        }
-        if wants_keyboard_input {
-            return None;
         }
         if input.consume_key(Modifiers::NONE, Key::Enter) {
             return browser.selected_entry().map(|entry| {
@@ -431,6 +619,38 @@ mod tests {
         action
     }
 
+    fn action_for_key_with_focused_text_field(
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) -> Option<FolderAction> {
+        let context = egui::Context::default();
+        let browser = Browser::open(std::env::temp_dir(), &context, false);
+        let id = egui::Id::unique("shortcut_text_field");
+        let mut text = String::new();
+        let mut output = context.run_ui(Default::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text).id(id))
+                .request_focus();
+        });
+        output.textures_delta.clear();
+
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+
+        let mut action = None;
+        let mut output = context.run_ui(input, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text).id(id));
+            action = folder_shortcut(&context, &browser);
+        });
+        output.textures_delta.clear();
+        action
+    }
+
     #[test]
     fn folder_shortcuts_do_not_reenter_the_egui_input_lock() {
         let context = egui::Context::default();
@@ -462,13 +682,24 @@ mod tests {
             Some(FolderAction::SetView(ViewMode::Cards))
         ));
     }
+
+    #[test]
+    fn clipboard_shortcuts_are_left_to_focused_text_fields() {
+        for key in [egui::Key::C, egui::Key::V, egui::Key::X] {
+            assert!(action_for_key_with_focused_text_field(key, egui::Modifiers::CTRL).is_none());
+        }
+    }
 }
 
 impl eframe::App for EloraApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_disk_scan();
+        self.poll_storage_analysis();
+        self.poll_operations(ui.ctx());
+
         // Периодическое обнаружение подключённых и отключённых накопителей.
         if self.last_scan.elapsed() >= Duration::from_secs(2) {
-            self.refresh_disks(false);
+            self.refresh_disks();
         }
         ui.ctx().request_repaint_after(Duration::from_secs(2));
 
@@ -476,15 +707,13 @@ impl eframe::App for EloraApp {
         if let Some(browser) = &mut self.browser {
             browser.poll();
         }
-        if self.disk_statistics.poll() {
-            ui.ctx().request_repaint_after(Duration::from_millis(150));
-        }
         if self.file_icons.poll(ui.ctx()) {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
 
         let mut nav: Option<NavRequest> = None;
         let mut home_action: Option<HomeAction> = None;
+        let mut drives_action: Option<DrivesAction> = None;
         let mut folder_action: Option<FolderAction> = None;
         let mut updated_preferences: Option<Preferences> = None;
 
@@ -535,8 +764,13 @@ impl eframe::App for EloraApp {
                                     home_action = home::show(
                                         ui,
                                         &self.disks,
-                                        &self.disk_statistics,
                                         self.error.as_deref(),
+                                        home::StorageState {
+                                            analysis: self.storage_analysis.as_ref(),
+                                            scanning: self.analysis_scan.is_some(),
+                                            error: self.storage_error.as_deref(),
+                                        },
+                                        &self.places,
                                         self.preferences.language,
                                     );
                                 }
@@ -553,6 +787,16 @@ impl eframe::App for EloraApp {
                                         ui,
                                         self.preferences,
                                         self.preferences_error.as_deref(),
+                                        self.preferences_recovery,
+                                    );
+                                }
+                                (Page::Drives, _) => {
+                                    drives_action = drives::show(
+                                        ui,
+                                        &self.disks,
+                                        self.error.as_deref(),
+                                        self.preferences.language,
+                                        &mut self.drives_state,
                                     );
                                 }
                                 (page, _) => placeholder::show(
@@ -582,8 +826,16 @@ impl eframe::App for EloraApp {
         }
         if let Some(action) = home_action {
             match action {
-                HomeAction::RefreshDrives => self.refresh_disks(true),
+                HomeAction::RefreshDrives => self.refresh_disks(),
+                HomeAction::AnalyzeStorage => self.start_storage_analysis(&ctx),
                 HomeAction::OpenFolder(path) => self.open_folder(path, &ctx),
+            }
+            changed = true;
+        }
+        if let Some(action) = drives_action {
+            match action {
+                DrivesAction::Refresh => self.refresh_disks(),
+                DrivesAction::OpenFolder(path) => self.open_folder(path, &ctx),
             }
             changed = true;
         }
@@ -596,8 +848,14 @@ impl eframe::App for EloraApp {
             let show_hidden_changed = preferences.show_hidden != self.preferences.show_hidden;
             self.preferences = preferences;
             match self.preferences.save() {
-                Ok(()) => self.preferences_error = None,
-                Err(error) => self.preferences_error = Some(error.to_string()),
+                Ok(()) => {
+                    self.preferences_error = None;
+                    self.preferences_recovery = false;
+                }
+                Err(error) => {
+                    self.preferences_error = Some(error.to_string());
+                    self.preferences_recovery = false;
+                }
             }
             if show_hidden_changed {
                 if let Some(browser) = &mut self.browser {

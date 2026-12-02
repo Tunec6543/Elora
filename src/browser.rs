@@ -1,5 +1,9 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use eframe::egui;
 
@@ -9,7 +13,10 @@ type LoadResult = Result<Vec<FileEntry>, String>;
 
 // Состояние загрузки содержимого папки
 pub enum LoadState {
-    Loading(Receiver<LoadResult>),
+    Loading {
+        receiver: Receiver<LoadResult>,
+        cancellation: Arc<AtomicBool>,
+    },
     Ready(Vec<FileEntry>),
     Failed(String),
 }
@@ -35,6 +42,7 @@ pub struct Browser {
     pub editing_name: bool,
     pub name_editor: String,
     pub clipboard: Option<Clipboard>,
+    pub delete_confirmation: Option<PathBuf>,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
 }
@@ -67,6 +75,7 @@ impl Browser {
             editing_name: false,
             name_editor: String::new(),
             clipboard: None,
+            delete_confirmation: None,
             back: Vec::new(),
             forward: Vec::new(),
         }
@@ -124,7 +133,7 @@ impl Browser {
         let (key, ascending) = (self.sort_key, self.ascending);
 
         let next = match &self.state {
-            LoadState::Loading(receiver) => match receiver.try_recv() {
+            LoadState::Loading { receiver, .. } => match receiver.try_recv() {
                 Ok(Ok(mut entries)) => {
                     files::sort_entries(&mut entries, key, ascending);
                     Some(LoadState::Ready(entries))
@@ -164,6 +173,7 @@ impl Browser {
     }
 
     pub fn refresh(&mut self, ctx: &egui::Context) {
+        self.cancel_current_load();
         self.state = spawn_load(self.path.clone(), self.show_hidden, ctx);
     }
 
@@ -196,12 +206,19 @@ impl Browser {
     }
 
     fn load(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.cancel_current_load();
         self.state = spawn_load(path.clone(), self.show_hidden, ctx);
         self.path = path;
         self.address = self.path.display().to_string();
         self.selected = None;
         self.editing_name = false;
         self.search_query.clear();
+    }
+
+    fn cancel_current_load(&mut self) {
+        if let LoadState::Loading { cancellation, .. } = &self.state {
+            cancellation.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -210,12 +227,18 @@ impl Browser {
 fn spawn_load(path: PathBuf, show_hidden: bool, ctx: &egui::Context) -> LoadState {
     let (sender, receiver) = mpsc::channel();
     let ctx = ctx.clone();
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let worker_cancellation = Arc::clone(&cancellation);
 
     std::thread::spawn(move || {
-        let result = files::read_directory(&path, show_hidden);
+        let result =
+            files::read_directory_cancellable(&path, show_hidden, Some(&worker_cancellation));
         let _ = sender.send(result);
         ctx.request_repaint();
     });
 
-    LoadState::Loading(receiver)
+    LoadState::Loading {
+        receiver,
+        cancellation,
+    }
 }

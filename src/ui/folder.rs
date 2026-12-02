@@ -35,6 +35,8 @@ pub enum FolderAction {
     BeginRename,
     Rename(String),
     Delete,
+    ConfirmDelete,
+    CancelDelete,
     Copy,
     Cut,
     Paste,
@@ -59,7 +61,7 @@ pub fn show(
         ui.set_min_size(ui.available_size());
 
         match &browser.state {
-            LoadState::Loading(_) => {
+            LoadState::Loading { .. } => {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
@@ -138,6 +140,41 @@ pub fn show(
             ui.close();
         }
     });
+
+    if let Some(path) = &browser.delete_confirmation {
+        egui::Window::new(i18n::text(
+            language,
+            "Confirm deletion",
+            "Подтверждение удаления",
+        ))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ui.ctx(), |ui| {
+            ui.label(i18n::text(
+                language,
+                "Are you sure you want to permanently delete this item?",
+                "Вы действительно хотите безвозвратно удалить этот элемент?",
+            ));
+            ui.add_space(4.0);
+            ui.label(path.display().to_string());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(i18n::text(language, "Delete", "Удалить"))
+                    .clicked()
+                {
+                    action = Some(FolderAction::ConfirmDelete);
+                }
+                if ui
+                    .button(i18n::text(language, "Cancel", "Отмена"))
+                    .clicked()
+                {
+                    action = Some(FolderAction::CancelDelete);
+                }
+            });
+        });
+    }
 
     action
 }
@@ -717,9 +754,17 @@ fn file_entry_interactions(
     language: Language,
     action: &mut Option<FolderAction>,
 ) {
+    let link_note = if entry.is_symlink {
+        format!(
+            "\n{}",
+            i18n::text(language, "Symbolic link", "Символическая ссылка")
+        )
+    } else {
+        String::new()
+    };
     let tooltip = if let Some(error) = icon_error {
         format!(
-            "{}\n{}: {error}",
+            "{}{link_note}\n{}: {error}",
             entry.path.display(),
             i18n::text(
                 language,
@@ -728,7 +773,7 @@ fn file_entry_interactions(
             )
         )
     } else {
-        entry.path.display().to_string()
+        format!("{}{link_note}", entry.path.display())
     };
     let response = response
         .on_hover_text(tooltip)
@@ -794,32 +839,14 @@ fn automatic_category(entry: &FileEntry, language: Language) -> Option<&'static 
         return None;
     }
 
-    let extension = entry
-        .path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let (english, russian) = match extension.as_str() {
-        "pdf" | "doc" | "docx" | "docm" | "odt" | "rtf" | "txt" | "md" | "markdown" | "csv"
-        | "xls" | "xlsx" | "xlsm" | "ods" | "ppt" | "pptx" | "odp" | "epub" | "mobi" => {
-            ("Document", "Документ")
-        }
-        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "webp" | "svg" | "ico"
-        | "heic" | "heif" | "avif" | "psd" | "raw" | "dng" => ("Image", "Изображение"),
-        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "opus" | "aiff" | "mid"
-        | "midi" => ("Audio", "Аудио"),
-        "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "m4v" | "mpeg" | "mpg" | "3gp" | "flv" => {
-            ("Video", "Видео")
-        }
-        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "tgz" | "tbz2" | "txz"
-        | "cab" | "iso" | "dmg" => ("Archive", "Архив"),
-        "rs" | "py" | "pyw" | "js" | "jsx" | "ts" | "tsx" | "java" | "c" | "h" | "hpp" | "cpp"
-        | "cc" | "cs" | "go" | "rb" | "php" | "swift" | "kt" | "kts" | "vue" | "svelte"
-        | "html" | "htm" | "css" | "scss" | "sass" | "less" | "json" | "yaml" | "yml" | "toml"
-        | "xml" | "sql" | "sh" | "bash" | "zsh" | "ps1" | "bat" | "cmd" | "lua" | "dart" | "ex"
-        | "exs" | "erl" | "hs" | "scala" | "r" | "ipynb" => ("Code", "Код"),
-        _ => ("Other", "Другое"),
+    let (english, russian) = match crate::files::FileCategory::from_path(&entry.path) {
+        crate::files::FileCategory::Document => ("Document", "Документ"),
+        crate::files::FileCategory::Image => ("Image", "Изображение"),
+        crate::files::FileCategory::Audio => ("Audio", "Аудио"),
+        crate::files::FileCategory::Video => ("Video", "Видео"),
+        crate::files::FileCategory::Archive => ("Archive", "Архив"),
+        crate::files::FileCategory::Code => ("Code", "Код"),
+        crate::files::FileCategory::Other => ("Other", "Другое"),
     };
 
     Some(i18n::text(language, english, russian))
@@ -834,6 +861,7 @@ mod tests {
             name: path.to_string(),
             path: PathBuf::from(path),
             is_dir,
+            is_symlink: false,
             size: 0,
             modified: None,
         }

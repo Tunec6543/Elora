@@ -58,14 +58,6 @@ pub fn show(
 
             let sections = [
                 (Icon::Home, "Home", "Главная", Page::Home),
-                (Icon::Spaces, "Spaces", "Пространства", Page::Spaces),
-                (
-                    Icon::Collections,
-                    "Collections",
-                    "Коллекции",
-                    Page::Collections,
-                ),
-                (Icon::Recent, "Recent", "Недавние", Page::Recent),
                 (Icon::Drives, "Drives", "Диски", Page::Drives),
             ];
             for (icon, english, russian, page) in sections {

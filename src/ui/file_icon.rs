@@ -5,6 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use eframe::egui;
 
 const MAX_CACHED_ICONS: usize = 512;
+const MAX_CACHED_ICON_ERRORS: usize = 256;
 const MAX_PENDING_ICONS: usize = 96;
 
 type IconResult = (PathBuf, Result<egui::ColorImage, String>);
@@ -13,6 +14,7 @@ pub struct FileIconCache {
     textures: HashMap<PathBuf, egui::TextureHandle>,
     texture_order: VecDeque<PathBuf>,
     failures: HashMap<PathBuf, String>,
+    failure_order: VecDeque<PathBuf>,
     pending: HashSet<PathBuf>,
     jobs: Sender<PathBuf>,
     results: Receiver<IconResult>,
@@ -36,17 +38,13 @@ impl FileIconCache {
         });
 
         #[cfg(not(windows))]
-        std::thread::spawn(move || {
-            while let Ok(path) = jobs_receiver.recv() {
-                let result = Err("Native file icons are supported on Windows only".to_string());
-                let _ = results_sender.send((path, result));
-            }
-        });
+        drop((jobs_receiver, results_sender));
 
         Self {
             textures: HashMap::new(),
             texture_order: VecDeque::new(),
             failures: HashMap::new(),
+            failure_order: VecDeque::new(),
             pending: HashSet::new(),
             jobs: jobs_sender,
             results: results_receiver,
@@ -54,6 +52,18 @@ impl FileIconCache {
     }
 
     pub fn request(&mut self, path: &Path) -> Result<Option<egui::TextureId>, String> {
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            return Ok(None);
+        }
+
+        #[cfg(windows)]
+        self.request_windows(path)
+    }
+
+    #[cfg(windows)]
+    fn request_windows(&mut self, path: &Path) -> Result<Option<egui::TextureId>, String> {
         if let Some(texture) = self.textures.get(path) {
             return Ok(Some(texture.id()));
         }
@@ -69,11 +79,23 @@ impl FileIconCache {
         if let Err(error) = self.jobs.send(path.clone()) {
             self.pending.remove(&path);
             let error = format!("Could not request system icon: {error}");
-            self.failures.insert(path, error.clone());
+            self.cache_failure(path, error.clone());
             return Err(error);
         }
 
         Ok(None)
+    }
+
+    fn cache_failure(&mut self, path: PathBuf, error: String) {
+        if !self.failures.contains_key(&path) {
+            self.failure_order.push_back(path.clone());
+        }
+        self.failures.insert(path, error);
+        while self.failure_order.len() > MAX_CACHED_ICON_ERRORS {
+            if let Some(evicted) = self.failure_order.pop_front() {
+                self.failures.remove(&evicted);
+            }
+        }
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
@@ -100,16 +122,16 @@ impl FileIconCache {
                             self.textures.insert(path, texture);
                         }
                         Err(error) => {
-                            self.failures.insert(path, error);
+                            self.cache_failure(path, error);
                         }
                     }
                     updated = true;
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
+                Err(TryRecvError::Disconnected) if !self.pending.is_empty() => {
                     let pending = std::mem::take(&mut self.pending);
                     for path in pending {
-                        self.failures.insert(
+                        self.cache_failure(
                             path,
                             "The system icon worker stopped unexpectedly".to_string(),
                         );
@@ -117,6 +139,7 @@ impl FileIconCache {
                     updated = true;
                     break;
                 }
+                Err(TryRecvError::Disconnected) => break,
             }
         }
 

@@ -7,7 +7,8 @@ use crate::theme::{self, ACCENT_SOFT, MUTED, TEXT};
 pub fn show(
     ui: &mut egui::Ui,
     preferences: Preferences,
-    save_error: Option<&str>,
+    settings_notice: Option<&str>,
+    recovered_settings: bool,
 ) -> Option<Preferences> {
     let mut updated = preferences;
     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -73,16 +74,37 @@ pub fn show(
                     i18n::text(preferences.language, "Show hidden files", "Показывать скрытые файлы"),
                 );
 
-                if let Some(error) = save_error {
+                if let Some(error) = settings_notice {
                     ui.add_space(6.0);
+                    let message = if recovered_settings {
+                        i18n::text(
+                            preferences.language,
+                            "Some invalid settings were ignored; defaults were used for those values.",
+                            "Некоторые повреждённые настройки проигнорированы; для них использованы значения по умолчанию.",
+                        )
+                    } else {
+                        error
+                    };
                     ui.colored_label(
-                        egui::Color32::from_rgb(180, 45, 35),
+                        if recovered_settings {
+                            egui::Color32::from_rgb(150, 100, 25)
+                        } else {
+                            egui::Color32::from_rgb(180, 45, 35)
+                        },
                         format!(
-                            "{}: {error}",
+                            "{}: {message}",
                             i18n::text(
                                 preferences.language,
-                                "Could not save settings",
-                                "Не удалось сохранить настройки"
+                                if recovered_settings {
+                                    "Settings recovery"
+                                } else {
+                                    "Settings issue"
+                                },
+                                if recovered_settings {
+                                    "Восстановление настроек"
+                                } else {
+                                    "Проблема настроек"
+                                }
                             )
                         ),
                     );

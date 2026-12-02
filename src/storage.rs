@@ -1,0 +1,437 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use chrono::Utc;
+use rusqlite::{Connection, params};
+
+use crate::files::FileCategory;
+
+const CATEGORIES: [FileCategory; 7] = [
+    FileCategory::Document,
+    FileCategory::Image,
+    FileCategory::Audio,
+    FileCategory::Video,
+    FileCategory::Archive,
+    FileCategory::Code,
+    FileCategory::Other,
+];
+
+#[derive(Clone, Debug)]
+pub struct CategoryUsage {
+    pub category: FileCategory,
+    pub file_count: u64,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LargeFolder {
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct StorageAnalysis {
+    pub completed_at: i64,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    pub skipped_directories: u64,
+    pub categories: Vec<CategoryUsage>,
+    pub large_folders: Vec<LargeFolder>,
+}
+
+impl StorageAnalysis {
+    fn empty() -> Self {
+        Self {
+            completed_at: Utc::now().timestamp(),
+            file_count: 0,
+            total_bytes: 0,
+            skipped_directories: 0,
+            categories: CATEGORIES
+                .iter()
+                .map(|&category| CategoryUsage {
+                    category,
+                    file_count: 0,
+                    bytes: 0,
+                })
+                .collect(),
+            large_folders: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct StorageStore {
+    path: PathBuf,
+}
+
+impl StorageStore {
+    pub fn open_default() -> Result<Self, String> {
+        let data_dir = dirs::data_dir().ok_or("Could not locate the application data directory")?;
+        let directory = data_dir.join("Elora");
+        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        Self::open_at(directory.join("storage.db"))
+    }
+
+    fn open_at(path: PathBuf) -> Result<Self, String> {
+        let store = Self { path };
+        let connection = store.connection()?;
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE IF NOT EXISTS drive_snapshots (
+                     id INTEGER PRIMARY KEY,
+                     captured_at INTEGER NOT NULL,
+                     mount_point TEXT NOT NULL,
+                     total_bytes INTEGER NOT NULL,
+                     available_bytes INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS drive_snapshots_mount_time
+                     ON drive_snapshots (mount_point, captured_at);
+                 CREATE TABLE IF NOT EXISTS analysis_runs (
+                     id INTEGER PRIMARY KEY,
+                     completed_at INTEGER NOT NULL,
+                     file_count INTEGER NOT NULL,
+                     total_bytes INTEGER NOT NULL,
+                     skipped_directories INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS analysis_categories (
+                     run_id INTEGER NOT NULL REFERENCES analysis_runs(id) ON DELETE CASCADE,
+                     category TEXT NOT NULL,
+                     file_count INTEGER NOT NULL,
+                     bytes INTEGER NOT NULL,
+                     PRIMARY KEY (run_id, category)
+                 );
+                 CREATE TABLE IF NOT EXISTS analysis_folders (
+                     run_id INTEGER NOT NULL REFERENCES analysis_runs(id) ON DELETE CASCADE,
+                     path TEXT NOT NULL,
+                     bytes INTEGER NOT NULL,
+                     PRIMARY KEY (run_id, path)
+                 );",
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(store)
+    }
+
+    fn connection(&self) -> Result<Connection, String> {
+        Connection::open(&self.path).map_err(|error| error.to_string())
+    }
+
+    pub fn record_drive_snapshot(
+        &self,
+        mount_point: &str,
+        total_bytes: u64,
+        available_bytes: u64,
+    ) -> Result<(), String> {
+        let connection = self.connection()?;
+        let now = Utc::now().timestamp();
+        connection
+            .execute(
+                "INSERT INTO drive_snapshots
+                    (captured_at, mount_point, total_bytes, available_bytes)
+                 SELECT ?1, ?2, ?3, ?4
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM drive_snapshots
+                     WHERE mount_point = ?2 AND captured_at > ?5
+                 )",
+                params![
+                    now,
+                    mount_point,
+                    to_sql_integer(total_bytes)?,
+                    to_sql_integer(available_bytes)?,
+                    now - 900
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn save_analysis(&self, analysis: &StorageAnalysis) -> Result<(), String> {
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO analysis_runs
+                    (completed_at, file_count, total_bytes, skipped_directories)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    analysis.completed_at,
+                    to_sql_integer(analysis.file_count)?,
+                    to_sql_integer(analysis.total_bytes)?,
+                    to_sql_integer(analysis.skipped_directories)?
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        let run_id = transaction.last_insert_rowid();
+
+        for item in &analysis.categories {
+            transaction
+                .execute(
+                    "INSERT INTO analysis_categories (run_id, category, file_count, bytes)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        run_id,
+                        item.category.storage_key(),
+                        to_sql_integer(item.file_count)?,
+                        to_sql_integer(item.bytes)?
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        for folder in &analysis.large_folders {
+            transaction
+                .execute(
+                    "INSERT INTO analysis_folders (run_id, path, bytes) VALUES (?1, ?2, ?3)",
+                    params![
+                        run_id,
+                        folder.path.to_string_lossy().into_owned(),
+                        to_sql_integer(folder.bytes)?
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        transaction.commit().map_err(|error| error.to_string())
+    }
+
+    pub fn load_latest_analysis(&self) -> Result<Option<StorageAnalysis>, String> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT id, completed_at, file_count, total_bytes, skipped_directories
+                 FROM analysis_runs ORDER BY completed_at DESC, id DESC LIMIT 1",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut rows = statement.query([]).map_err(|error| error.to_string())?;
+        let Some(row) = rows.next().map_err(|error| error.to_string())? else {
+            return Ok(None);
+        };
+        let run_id: i64 = row.get(0).map_err(|error| error.to_string())?;
+        let mut analysis = StorageAnalysis {
+            completed_at: row.get(1).map_err(|error| error.to_string())?,
+            file_count: from_sql_integer(row.get(2).map_err(|error| error.to_string())?)?,
+            total_bytes: from_sql_integer(row.get(3).map_err(|error| error.to_string())?)?,
+            skipped_directories: from_sql_integer(row.get(4).map_err(|error| error.to_string())?)?,
+            categories: Vec::new(),
+            large_folders: Vec::new(),
+        };
+        drop(rows);
+        drop(statement);
+
+        let mut categories = connection
+            .prepare(
+                "SELECT category, file_count, bytes FROM analysis_categories
+                 WHERE run_id = ?1 ORDER BY category",
+            )
+            .map_err(|error| error.to_string())?;
+        let category_rows = categories
+            .query_map([run_id], |row| {
+                let key: String = row.get(0)?;
+                let count: i64 = row.get(1)?;
+                let bytes: i64 = row.get(2)?;
+                Ok((key, count, bytes))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in category_rows {
+            let (key, count, bytes) = row.map_err(|error| error.to_string())?;
+            if let Some(category) = FileCategory::from_storage_key(&key) {
+                analysis.categories.push(CategoryUsage {
+                    category,
+                    file_count: from_sql_integer(count)?,
+                    bytes: from_sql_integer(bytes)?,
+                });
+            }
+        }
+        drop(categories);
+
+        let mut folders = connection
+            .prepare(
+                "SELECT path, bytes FROM analysis_folders
+                 WHERE run_id = ?1 ORDER BY bytes DESC",
+            )
+            .map_err(|error| error.to_string())?;
+        let folder_rows = folders
+            .query_map([run_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in folder_rows {
+            let (path, bytes) = row.map_err(|error| error.to_string())?;
+            analysis.large_folders.push(LargeFolder {
+                path: PathBuf::from(path),
+                bytes: from_sql_integer(bytes)?,
+            });
+        }
+        Ok(Some(analysis))
+    }
+}
+
+fn to_sql_integer(value: u64) -> Result<i64, String> {
+    i64::try_from(value).map_err(|_| "Storage value exceeds SQLite integer capacity".to_string())
+}
+
+fn from_sql_integer(value: i64) -> Result<u64, String> {
+    u64::try_from(value).map_err(|_| "Storage database contains a negative size".to_string())
+}
+
+pub fn analyze_roots(roots: &[PathBuf]) -> StorageAnalysis {
+    let mut analysis = StorageAnalysis::empty();
+    let mut category_totals = CATEGORIES
+        .iter()
+        .map(|&category| (category, (0_u64, 0_u64)))
+        .collect::<BTreeMap<_, _>>();
+    let mut folder_totals = BTreeMap::<PathBuf, u64>::new();
+
+    for root in roots {
+        let mut pending = vec![(root.clone(), None::<PathBuf>)];
+        while let Some((directory, top_folder)) = pending.pop() {
+            let entries = match std::fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    analysis.skipped_directories += 1;
+                    continue;
+                }
+            };
+
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(_) => {
+                        analysis.skipped_directories += 1;
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                let metadata = match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(_) => {
+                        analysis.skipped_directories += 1;
+                        continue;
+                    }
+                };
+                if metadata.file_type().is_symlink() {
+                    continue;
+                }
+                if metadata.is_dir() {
+                    let top_folder = top_folder.clone().or_else(|| Some(path.clone()));
+                    pending.push((path, top_folder));
+                    continue;
+                }
+                if !metadata.is_file() {
+                    continue;
+                }
+
+                let bytes = metadata.len();
+                analysis.file_count += 1;
+                analysis.total_bytes = analysis.total_bytes.saturating_add(bytes);
+                let category = FileCategory::from_path(&path);
+                if let Some((count, total)) = category_totals.get_mut(&category) {
+                    *count += 1;
+                    *total = total.saturating_add(bytes);
+                }
+                if let Some(folder) = &top_folder {
+                    let total = folder_totals.entry(folder.clone()).or_default();
+                    *total = total.saturating_add(bytes);
+                }
+            }
+        }
+    }
+
+    analysis.categories = CATEGORIES
+        .iter()
+        .map(|&category| {
+            let (file_count, bytes) = category_totals[&category];
+            CategoryUsage {
+                category,
+                file_count,
+                bytes,
+            }
+        })
+        .collect();
+    analysis.large_folders = folder_totals
+        .into_iter()
+        .map(|(path, bytes)| LargeFolder { path, bytes })
+        .collect();
+    analysis
+        .large_folders
+        .sort_by_key(|folder| std::cmp::Reverse(folder.bytes));
+    analysis.large_folders.truncate(8);
+    analysis
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_file_categories_and_top_level_folder_sizes() {
+        let root = std::env::temp_dir().join(format!(
+            "elora-storage-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let folder = root.join("projects");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("app.rs"), [0_u8; 10]).unwrap();
+        std::fs::write(folder.join("notes.txt"), [0_u8; 5]).unwrap();
+        std::fs::write(root.join("photo.png"), [0_u8; 20]).unwrap();
+
+        let analysis = analyze_roots(std::slice::from_ref(&root));
+        let code = analysis
+            .categories
+            .iter()
+            .find(|usage| usage.category == FileCategory::Code)
+            .unwrap();
+        let images = analysis
+            .categories
+            .iter()
+            .find(|usage| usage.category == FileCategory::Image)
+            .unwrap();
+
+        assert_eq!(analysis.file_count, 3);
+        assert_eq!(analysis.total_bytes, 35);
+        assert_eq!(code.bytes, 10);
+        assert_eq!(images.bytes, 20);
+        assert_eq!(analysis.large_folders[0].path, folder);
+        assert_eq!(analysis.large_folders[0].bytes, 15);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persists_and_restores_the_latest_analysis() {
+        let root = std::env::temp_dir().join(format!(
+            "elora-storage-db-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = StorageStore::open_at(root.join("storage.db")).unwrap();
+        let analysis = StorageAnalysis {
+            completed_at: Utc::now().timestamp(),
+            file_count: 2,
+            total_bytes: 42,
+            skipped_directories: 1,
+            categories: vec![CategoryUsage {
+                category: FileCategory::Document,
+                file_count: 2,
+                bytes: 42,
+            }],
+            large_folders: vec![LargeFolder {
+                path: PathBuf::from("C:\\Data"),
+                bytes: 42,
+            }],
+        };
+
+        store.save_analysis(&analysis).unwrap();
+        let restored = store.load_latest_analysis().unwrap().unwrap();
+        assert_eq!(restored.file_count, analysis.file_count);
+        assert_eq!(restored.total_bytes, analysis.total_bytes);
+        assert_eq!(restored.skipped_directories, analysis.skipped_directories);
+        assert_eq!(restored.categories[0].bytes, 42);
+        assert_eq!(restored.large_folders[0].bytes, 42);
+
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

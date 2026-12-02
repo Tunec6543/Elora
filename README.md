@@ -11,8 +11,9 @@ Rather than treating file management as a collection of folders and paths, Elora
 ## Features
 
 - **Disk Overview** — visual representation of available storage devices.
-- **Storage Information** — disk capacity, media type, device name, file system, and temperature availability.
-- **Volume Statistics** — background recursive file counts with a breakdown by file type; inaccessible entries are reported.
+- **Storage Information** — disk capacity, media type, device name, and file system.
+- **Storage Intelligence** — on-demand background scans with per-drive space maps, file-type breakdowns, and the largest folders.
+- **Local Storage Database** — SQLite-backed analysis results and periodic drive-capacity snapshots.
 - **Automatic File Labels** — classify file cards by type using their extensions.
 - **System File Icons** — resolve icons from each source path, including icons configured in Windows shortcut Properties.
 - **Flexible File Views** — switch between responsive cards and a compact list using the toolbar or Shift + Plus / Shift + Minus.
@@ -20,6 +21,7 @@ Rather than treating file management as a collection of folders and paths, Elora
 - **Unified Design System** — consistent surfaces, borders, spacing, and terracotta interaction states.
 - **Smooth Motion** — subtle page transitions, navigation and row hover feedback, and animated disk usage.
 - **Native Performance** — built with Rust for efficient resource usage.
+- **Background Operations** — drive scans, directory loading, and file copy, move, and delete work run outside the UI thread.
 - **Adaptive Layout** — interface designed to accommodate different window sizes.
 
 ## Tech Stack
@@ -30,6 +32,7 @@ Rather than treating file management as a collection of folders and paths, Elora
 | egui       | Graphical user interface       |
 | eframe     | Desktop application framework  |
 | sysinfo    | System and storage information |
+| rusqlite   | Local storage history          |
 
 ## Design Philosophy
 
@@ -68,15 +71,16 @@ The interface and functionality may change as the project evolves. Some concepts
 - Sort folders and files by name, modification time, and size.
 - Open files with the platform default application.
 - Discover, refresh, and open local drives.
-- Display media and volume details, plus background file counts by type; unavailable temperature readings are labeled rather than guessed.
+- Display media and volume details.
 - Automatically label files as documents, images, audio, video, archives, code, or other.
 - Load each file's icon from the Windows Shell, honoring icons configured for `.lnk` shortcuts.
 - Use mouse side buttons to navigate backward and forward through folder history.
 - Search the current folder and enter paths directly.
 - Choose English or Russian; the selection is saved between launches.
 - Show or hide dotfiles and Windows hidden files from Settings.
-- Create, rename, delete, copy, cut, and paste files or folders.
+- Create, rename, copy, cut, and paste files or folders; confirm deletions and preserve symbolic links.
 - Responsive sidebar and adaptive disk cards.
+- Analyze connected drives in the background; review file categories and largest folders, with results persisted locally.
 
 ### Core requirements for a full file manager
 - Selection model: single and multi-selection, range selection, select-all, and keyboard focus.

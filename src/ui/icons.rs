@@ -9,15 +9,11 @@ use eframe::egui::{self, Color32, Painter, Rect, Stroke, StrokeKind, vec2};
 #[derive(Clone, Copy)]
 pub enum Icon {
     Home,
-    Spaces,
-    Collections,
-    Recent,
     Drives,
     Downloads,
     Documents,
     Pictures,
     Settings,
-    Plus,
     ArrowLeft,
     ArrowRight,
     ArrowUp,
@@ -65,22 +61,6 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line((10.0, 14.5), (14.0, 14.5));
             line((14.0, 14.5), (14.0, 20.5));
         }
-        Icon::Spaces => {
-            boxed(3.5, 3.5, 10.5, 10.5, 2.0);
-            boxed(13.5, 3.5, 20.5, 10.5, 2.0);
-            boxed(3.5, 13.5, 10.5, 20.5, 2.0);
-            boxed(13.5, 13.5, 20.5, 20.5, 2.0);
-        }
-        Icon::Collections => {
-            boxed(3.5, 4.0, 20.5, 8.0, 1.5);
-            boxed(3.5, 10.0, 20.5, 14.0, 1.5);
-            boxed(3.5, 16.0, 20.5, 20.0, 1.5);
-        }
-        Icon::Recent => {
-            painter.circle_stroke(p(12.0, 12.0), 9.0 * k, stroke);
-            line((12.0, 6.5), (12.0, 12.0));
-            line((12.0, 12.0), (16.0, 14.5));
-        }
         Icon::Drives => {
             boxed(3.0, 7.0, 21.0, 17.0, 3.0);
             line((6.5, 13.5), (13.5, 13.5));
@@ -126,10 +106,6 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                     stroke,
                 );
             }
-        }
-        Icon::Plus => {
-            line((12.0, 5.0), (12.0, 19.0));
-            line((5.0, 12.0), (19.0, 12.0));
         }
         Icon::ArrowLeft => {
             line((19.0, 12.0), (5.0, 12.0));

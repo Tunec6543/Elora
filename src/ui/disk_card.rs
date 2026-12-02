@@ -1,19 +1,15 @@
 use eframe::egui;
 
-use crate::disks::{DiskInfo, DiskStatisticsScanner, FileStatisticsState};
+use std::path::PathBuf;
+
+use crate::disks::DiskInfo;
 use crate::format::format_gb;
 use crate::i18n::{self, Language};
 use crate::theme::{self, ACCENT, MUTED, SHORT_MOTION, TEXT, WHITE};
 
 // Отрисовка одной карточки накопителя
 // Возвращает true, если на карточку нажали
-pub fn show(
-    ui: &mut egui::Ui,
-    disk: &DiskInfo,
-    disk_statistics: &DiskStatisticsScanner,
-    card_width: f32,
-    language: Language,
-) -> bool {
+pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32, language: Language) -> bool {
     let used = disk.total.saturating_sub(disk.available);
     let device_name = if disk.device_name.is_empty() {
         i18n::text(language, "Unknown", "Неизвестно")
@@ -173,107 +169,7 @@ pub fn show(
                     i18n::text(language, "Device", "Устройство"),
                     device_name,
                 );
-                ui.add_space(16.0);
-                detail_field(
-                    ui,
-                    i18n::text(language, "Temperature", "Температура"),
-                    i18n::text(
-                        language,
-                        "Unavailable from system API",
-                        "Недоступна через системный API",
-                    ),
-                );
             });
-
-            ui.add_space(14.0);
-            ui.separator();
-            ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new(i18n::text(language, "FILE STATISTICS", "ФАЙЛЫ"))
-                    .size(11.0)
-                    .strong()
-                    .color(MUTED),
-            );
-            match disk_statistics.state(&disk.mount_point) {
-                Some(FileStatisticsState::Scanning { files_seen }) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}: {files_seen}",
-                                i18n::text(language, "Scanning files", "Просканировано файлов")
-                            ))
-                            .color(MUTED),
-                        );
-                    });
-                }
-                Some(FileStatisticsState::Ready(statistics)) => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} {}",
-                                statistics.total_files,
-                                i18n::text(language, "files", "файлов")
-                            ))
-                            .strong()
-                            .color(TEXT),
-                        );
-                        if statistics.skipped_entries > 0 {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}: {}",
-                                    i18n::text(language, "Skipped", "Пропущено"),
-                                    statistics.skipped_entries
-                                ))
-                                .size(11.0)
-                                .color(MUTED),
-                            );
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (file_type, count) in &statistics.by_type {
-                            let file_type = match file_type.as_str() {
-                                "(no extension)" => {
-                                    i18n::text(language, "No extension", "Без расширения")
-                                }
-                                "Other" => i18n::text(language, "Other", "Другие"),
-                                file_type => file_type,
-                            };
-                            egui::Frame::new()
-                                .fill(theme::ACCENT_SOFT)
-                                .corner_radius(theme::CONTROL_RADIUS)
-                                .inner_margin(egui::Margin::symmetric(8, 4))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("{file_type}: {count}"))
-                                            .size(11.0)
-                                            .color(TEXT),
-                                    );
-                                });
-                        }
-                    });
-                }
-                Some(FileStatisticsState::Failed(error)) => {
-                    ui.colored_label(
-                        ACCENT,
-                        format!(
-                            "{}: {error}",
-                            i18n::text(language, "File scan failed", "Ошибка сканирования файлов")
-                        ),
-                    );
-                }
-                None => {
-                    ui.label(
-                        egui::RichText::new(i18n::text(
-                            language,
-                            "File scan not started",
-                            "Сканирование не запущено",
-                        ))
-                        .color(MUTED),
-                    );
-                }
-            }
         });
     });
 
@@ -311,6 +207,57 @@ fn detail_field(ui: &mut egui::Ui, title: &str, value: &str) {
         ui.label(egui::RichText::new(title).size(12.0).color(MUTED));
         ui.label(egui::RichText::new(value).color(TEXT));
     });
+}
+
+pub fn summary_metric(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: String,
+    value_color: egui::Color32,
+    value_size: f32,
+) {
+    ui.vertical(|ui| {
+        ui.label(egui::RichText::new(label).size(10.0).color(MUTED));
+        ui.label(
+            egui::RichText::new(value)
+                .size(value_size)
+                .strong()
+                .color(value_color),
+        );
+    });
+}
+
+pub fn grid(
+    ui: &mut egui::Ui,
+    disks: &[&DiskInfo],
+    language: Language,
+    id: &str,
+) -> Option<PathBuf> {
+    let mut opened = None;
+    let spacing = 16.0;
+    let grid_width = ui.available_width().max(1.0);
+    let min_outer_card_width = 288.0;
+    let columns =
+        (((grid_width + spacing) / (min_outer_card_width + spacing)).floor() as usize).max(1);
+    let outer_card_width =
+        ((grid_width - spacing * (columns - 1) as f32) / columns as f32).max(190.0);
+    let card_width = (outer_card_width - 48.0).clamp(142.0, 420.0);
+
+    egui::Grid::new(id)
+        .num_columns(columns)
+        .spacing(egui::vec2(spacing, spacing))
+        .show(ui, |ui| {
+            for (index, disk) in disks.iter().enumerate() {
+                if show(ui, disk, card_width, language) {
+                    opened = Some(PathBuf::from(&disk.mount_point));
+                }
+                if (index + 1) % columns == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+
+    opened
 }
 
 fn disk_icon(ui: &mut egui::Ui, removable: bool) {

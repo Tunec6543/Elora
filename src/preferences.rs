@@ -10,16 +10,22 @@ pub struct Preferences {
 }
 
 impl Preferences {
-    pub fn load() -> io::Result<Self> {
+    pub fn load_recovering() -> io::Result<(Self, Option<String>)> {
         let Some(path) = preferences_path() else {
-            return Ok(Self::default());
+            return Ok((Self::default(), None));
         };
         let contents = match std::fs::read_to_string(path) {
             Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((Self::default(), None));
+            }
             Err(error) => return Err(error),
         };
-        Self::parse(&contents)
+        let (preferences, recovered) = Self::parse_recovering(&contents);
+        let warning = recovered.then(|| {
+            "Some invalid settings were ignored; defaults were used for those values.".to_string()
+        });
+        Ok((preferences, warning))
     }
 
     pub fn save(self) -> io::Result<()> {
@@ -40,31 +46,35 @@ impl Preferences {
         )
     }
 
-    fn parse(contents: &str) -> io::Result<Self> {
+    fn parse_recovering(contents: &str) -> (Self, bool) {
         let mut preferences = Self::default();
+        let mut recovered = false;
         for line in contents.lines().filter(|line| !line.trim().is_empty()) {
-            let (key, value) = line
-                .split_once('=')
-                .ok_or_else(|| io::Error::other("Invalid preference entry"))?;
+            let Some((key, value)) = line.split_once('=') else {
+                recovered = true;
+                continue;
+            };
             match key.trim() {
-                "language" => {
-                    preferences.language = match value.trim() {
-                        "en" => Language::English,
-                        "ru" => Language::Russian,
-                        _ => return Err(io::Error::other("Unsupported language preference")),
-                    };
-                }
-                "show_hidden" => {
-                    preferences.show_hidden = match value.trim() {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(io::Error::other("Invalid show_hidden preference")),
-                    };
-                }
-                _ => return Err(io::Error::other("Unknown preference")),
+                "language" => match value.trim() {
+                    "en" => preferences.language = Language::English,
+                    "ru" => preferences.language = Language::Russian,
+                    _ => {
+                        preferences.language = Language::default();
+                        recovered = true;
+                    }
+                },
+                "show_hidden" => match value.trim() {
+                    "true" => preferences.show_hidden = true,
+                    "false" => preferences.show_hidden = false,
+                    _ => {
+                        preferences.show_hidden = false;
+                        recovered = true;
+                    }
+                },
+                _ => recovered = true,
             }
         }
-        Ok(preferences)
+        (preferences, recovered)
     }
 }
 
@@ -78,14 +88,19 @@ mod tests {
 
     #[test]
     fn parses_preferences() {
-        let preferences = Preferences::parse("language=ru\nshow_hidden=true\n").unwrap();
+        let (preferences, recovered) =
+            Preferences::parse_recovering("language=ru\nshow_hidden=true\n");
         assert_eq!(preferences.language, Language::Russian);
         assert!(preferences.show_hidden);
+        assert!(!recovered);
     }
 
     #[test]
-    fn rejects_invalid_preferences() {
-        assert!(Preferences::parse("language=fr\n").is_err());
-        assert!(Preferences::parse("show_hidden=maybe\n").is_err());
+    fn recovers_valid_settings_when_other_entries_are_corrupted() {
+        let (preferences, recovered) =
+            Preferences::parse_recovering("language=ru\nshow_hidden=maybe\nbroken\n");
+        assert_eq!(preferences.language, Language::Russian);
+        assert!(!preferences.show_hidden);
+        assert!(recovered);
     }
 }
