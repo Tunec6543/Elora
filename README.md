@@ -14,6 +14,7 @@ Rather than treating file management as a collection of folders and paths, Elora
 - **Storage Information** — disk capacity, media type, device name, and file system.
 - **Storage Intelligence** — on-demand background scans with per-drive space maps, file-type breakdowns, and the largest folders.
 - **Local Storage Database** — SQLite-backed analysis results and periodic drive-capacity snapshots.
+- **Storage Pulse** — 24-hour, 7-day, and 30-day drive-usage trends, fill-rate indicators, category history, and growing-folder comparisons.
 - **Automatic File Labels** — classify file cards by type using their extensions.
 - **System File Icons** — resolve icons from each source path, including icons configured in Windows shortcut Properties.
 - **Flexible File Views** — switch between responsive cards and a compact list using the toolbar or Shift + Plus / Shift + Minus.
@@ -81,6 +82,7 @@ The interface and functionality may change as the project evolves. Some concepts
 - Create, rename, copy, cut, and paste files or folders; confirm deletions and preserve symbolic links.
 - Responsive sidebar and adaptive disk cards.
 - Analyze connected drives in the background; review file categories and largest folders, with results persisted locally.
+- Track used/free capacity over time, compare category and major-folder sizes across analyses, and view stable, increasing, or rapid-fill indicators.
 
 ### Core requirements for a full file manager
 - Selection model: single and multi-selection, range selection, select-all, and keyboard focus.

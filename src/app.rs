@@ -10,7 +10,7 @@ use crate::files;
 use crate::i18n;
 use crate::nav::{NavRequest, Page, Place, default_places};
 use crate::preferences::Preferences;
-use crate::storage::{self, StorageAnalysis, StorageStore};
+use crate::storage::{self, PulseHistory, StorageAnalysis, StorageStore};
 use crate::theme::{self, BACKGROUND};
 use crate::ui::drives::{self, DrivesAction, DrivesState};
 use crate::ui::folder::{self, FolderAction};
@@ -20,14 +20,21 @@ use crate::ui::{file_icon::FileIconCache, placeholder, settings, sidebar};
 type OperationResult = (PathBuf, Result<(String, Option<PathBuf>), String>);
 type OperationJob = Box<dyn FnOnce() -> Result<(String, Option<PathBuf>), String> + Send>;
 type AnalysisResult = Result<(StorageAnalysis, Result<(), String>), String>;
+type DiskScanResult = Result<(Vec<DiskInfo>, Option<Result<bool, String>>), String>;
+type PulseHistoryResult = Result<PulseHistory, String>;
 
 pub struct EloraApp {
     disks: Vec<DiskInfo>,
-    disk_scan: Option<Receiver<Result<Vec<DiskInfo>, String>>>,
+    disk_scan: Option<Receiver<DiskScanResult>>,
     storage_store: Option<StorageStore>,
     storage_analysis: Option<StorageAnalysis>,
     analysis_scan: Option<Receiver<AnalysisResult>>,
     storage_error: Option<String>,
+    pulse_history: Option<PulseHistory>,
+    pulse_history_scan: Option<Receiver<PulseHistoryResult>>,
+    pulse_refresh_started: Option<Instant>,
+    pulse_error: Option<String>,
+    pulse_view_state: crate::ui::pulse::PulseViewState,
     operations: Vec<Receiver<OperationResult>>,
     file_icons: FileIconCache,
     error: Option<String>,
@@ -44,10 +51,6 @@ pub struct EloraApp {
 
 impl EloraApp {
     pub fn new() -> Self {
-        let (disk_sender, disk_scan) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = disk_sender.send(load_disks());
-        });
         let (storage_store, storage_analysis, storage_error) = match StorageStore::open_default() {
             Ok(store) => match store.load_latest_analysis() {
                 Ok(analysis) => (Some(store), analysis, None),
@@ -55,6 +58,7 @@ impl EloraApp {
             },
             Err(error) => (None, None, Some(error)),
         };
+        let disk_scan = spawn_disk_scan(storage_store.clone());
         let (preferences, preferences_error, preferences_recovery) =
             match Preferences::load_recovering() {
                 Ok((preferences, warning)) => {
@@ -72,6 +76,11 @@ impl EloraApp {
             storage_analysis,
             analysis_scan: None,
             storage_error,
+            pulse_history: None,
+            pulse_history_scan: None,
+            pulse_refresh_started: None,
+            pulse_error: None,
+            pulse_view_state: crate::ui::pulse::PulseViewState::default(),
             operations: Vec::new(),
             file_icons,
             error: None,
@@ -99,11 +108,7 @@ impl EloraApp {
             return;
         }
         self.last_scan = Instant::now();
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(load_disks());
-        });
-        self.disk_scan = Some(receiver);
+        self.disk_scan = Some(spawn_disk_scan(self.storage_store.clone()));
     }
 
     fn poll_disk_scan(&mut self) {
@@ -121,23 +126,86 @@ impl EloraApp {
             self.disk_scan = None;
             self.last_scan = Instant::now();
             match result {
-                Ok(disks) => {
+                Ok((disks, snapshot_result)) => {
                     self.disks = disks;
                     self.error = None;
-                    if let Some(store) = &self.storage_store {
-                        for disk in &self.disks {
-                            if let Err(error) = store.record_drive_snapshot(
-                                &disk.mount_point,
-                                disk.total,
-                                disk.available,
-                            ) {
-                                self.storage_error = Some(error);
-                                break;
-                            }
-                        }
+                    match snapshot_result {
+                        Some(Ok(true)) => self.pulse_refresh_started = None,
+                        Some(Ok(false)) | None => {}
+                        Some(Err(error)) => self.storage_error = Some(error),
                     }
                 }
                 Err(error) => self.error = Some(error),
+            }
+        }
+    }
+
+    fn start_pulse_history_load(&mut self, ctx: &egui::Context) {
+        if self.pulse_history_scan.is_some() {
+            return;
+        }
+        let Some(store) = self.storage_store.clone() else {
+            self.pulse_error = Some("Storage database is unavailable".to_string());
+            self.pulse_refresh_started = Some(Instant::now());
+            return;
+        };
+        let since = chrono::Utc::now().timestamp() - 30 * 24 * 60 * 60;
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(store.load_pulse_history(since));
+            ctx.request_repaint();
+        });
+        self.pulse_refresh_started = Some(Instant::now());
+        self.pulse_history_scan = Some(receiver);
+    }
+
+    fn poll_pulse_history(&mut self) {
+        let result = match &self.pulse_history_scan {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(
+                    "Storage history worker stopped unexpectedly".to_string(),
+                )),
+            },
+            None => None,
+        };
+        if let Some(result) = result {
+            self.pulse_history_scan = None;
+            match result {
+                Ok(history) => {
+                    self.pulse_history = Some(history);
+                    self.pulse_error = None;
+                }
+                Err(error) => self.pulse_error = Some(error),
+            }
+        }
+    }
+
+    fn poll_storage_analysis(&mut self) {
+        let result = match &self.analysis_scan {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("Storage analysis worker stopped unexpectedly".into()))
+                }
+            },
+            None => None,
+        };
+        if let Some(result) = result {
+            self.analysis_scan = None;
+            match result {
+                Ok((analysis, save_result)) => {
+                    self.storage_analysis = Some(analysis);
+                    self.pulse_refresh_started = None;
+                    match save_result {
+                        Ok(()) => self.storage_error = None,
+                        Err(error) => self.storage_error = Some(error),
+                    }
+                }
+                Err(error) => self.storage_error = Some(error),
             }
         }
     }
@@ -168,32 +236,6 @@ impl EloraApp {
             ctx.request_repaint();
         });
         self.analysis_scan = Some(receiver);
-    }
-
-    fn poll_storage_analysis(&mut self) {
-        let result = match &self.analysis_scan {
-            Some(receiver) => match receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    Some(Err("Storage analysis worker stopped unexpectedly".into()))
-                }
-            },
-            None => None,
-        };
-        if let Some(result) = result {
-            self.analysis_scan = None;
-            match result {
-                Ok((analysis, save_result)) => {
-                    self.storage_analysis = Some(analysis);
-                    match save_result {
-                        Ok(()) => self.storage_error = None,
-                        Err(error) => self.storage_error = Some(error),
-                    }
-                }
-                Err(error) => self.storage_error = Some(error),
-            }
-        }
     }
 
     fn spawn_operation(&mut self, ctx: &egui::Context, directory: PathBuf, job: OperationJob) {
@@ -576,6 +618,18 @@ fn folder_shortcut(ctx: &egui::Context, browser: &Browser) -> Option<FolderActio
     })
 }
 
+fn spawn_disk_scan(store: Option<StorageStore>) -> Receiver<DiskScanResult> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = load_disks().map(|disks| {
+            let snapshot_result = store.map(|store| store.record_drive_snapshots(&disks));
+            (disks, snapshot_result)
+        });
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,11 +749,19 @@ impl eframe::App for EloraApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_disk_scan();
         self.poll_storage_analysis();
+        self.poll_pulse_history();
         self.poll_operations(ui.ctx());
 
         // Периодическое обнаружение подключённых и отключённых накопителей.
         if self.last_scan.elapsed() >= Duration::from_secs(2) {
             self.refresh_disks();
+        }
+        let pulse_refresh_due = self
+            .pulse_refresh_started
+            .map(|started| started.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(true);
+        if self.pulse_history_scan.is_none() && pulse_refresh_due {
+            self.start_pulse_history_load(ui.ctx());
         }
         ui.ctx().request_repaint_after(Duration::from_secs(2));
 
@@ -765,10 +827,15 @@ impl eframe::App for EloraApp {
                                         ui,
                                         &self.disks,
                                         self.error.as_deref(),
+                                        self.disk_scan.is_some(),
                                         home::StorageState {
                                             analysis: self.storage_analysis.as_ref(),
                                             scanning: self.analysis_scan.is_some(),
                                             error: self.storage_error.as_deref(),
+                                            pulse_history: self.pulse_history.as_ref(),
+                                            pulse_loading: self.pulse_history_scan.is_some(),
+                                            pulse_error: self.pulse_error.as_deref(),
+                                            pulse_state: &mut self.pulse_view_state,
                                         },
                                         &self.places,
                                         self.preferences.language,

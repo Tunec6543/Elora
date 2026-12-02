@@ -9,10 +9,38 @@ pub const TEXT: Color32 = Color32::from_rgb(35, 35, 35);
 pub const MUTED: Color32 = Color32::from_rgb(125, 125, 125);
 pub const BORDER: Color32 = Color32::from_rgb(232, 229, 227);
 pub const HOVER: Color32 = Color32::from_rgb(248, 246, 245);
+pub const SUCCESS: Color32 = Color32::from_rgb(74, 128, 99);
+pub const WARNING: Color32 = Color32::from_rgb(185, 122, 49);
+pub const CRITICAL: Color32 = Color32::from_rgb(176, 57, 48);
+pub const INFO: Color32 = Color32::from_rgb(88, 125, 157);
 pub const SURFACE_RADIUS: f32 = 18.0;
 pub const CONTROL_RADIUS: f32 = 10.0;
 pub const SHORT_MOTION: f32 = 0.16;
 pub const PAGE_MOTION: f32 = 0.22;
+
+pub fn apply(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::light();
+    visuals.panel_fill = BACKGROUND;
+    visuals.window_fill = WHITE;
+    visuals.selection.bg_fill = ACCENT_SOFT;
+    visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    visuals.widgets.inactive.bg_fill = WHITE;
+    visuals.widgets.inactive.weak_bg_fill = ACCENT_SOFT;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER);
+    visuals.widgets.hovered.bg_fill = HOVER;
+    visuals.widgets.hovered.weak_bg_fill = HOVER;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT_SOFT);
+    visuals.widgets.active.bg_fill = ACCENT_SOFT;
+    visuals.widgets.active.weak_bg_fill = ACCENT_SOFT;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+    visuals.widgets.open = visuals.widgets.hovered;
+    ctx.set_visuals(visuals);
+    ctx.global_style_mut(|style| {
+        style.animation_time = SHORT_MOTION;
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(10.0, 6.0);
+    });
+}
 
 pub fn surface_frame(inner_margin: egui::Margin) -> egui::Frame {
     egui::Frame::new()

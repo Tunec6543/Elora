@@ -7,7 +7,7 @@ use crate::files::FileCategory;
 use crate::format::format_size;
 use crate::i18n::{self, Language};
 use crate::storage::StorageAnalysis;
-use crate::theme::{self, ACCENT, ACCENT_SOFT, MUTED, TEXT};
+use crate::theme::{self, ACCENT, ACCENT_SOFT, CRITICAL, MUTED, TEXT, WARNING};
 
 const CATEGORY_COLORS: [egui::Color32; 7] = [
     egui::Color32::from_rgb(191, 65, 33),
@@ -60,7 +60,11 @@ pub fn show(
                 analyze = ui
                     .add_enabled(
                         !scanning && !disks.is_empty(),
-                        egui::Button::new(button_label),
+                        egui::Button::new(
+                            egui::RichText::new(button_label).color(egui::Color32::WHITE),
+                        )
+                        .fill(ACCENT)
+                        .stroke(egui::Stroke::NONE),
                     )
                     .on_disabled_hover_text(i18n::text(
                         language,
@@ -77,7 +81,7 @@ pub fn show(
 
         if let Some(error) = error {
             ui.colored_label(
-                ACCENT,
+                CRITICAL,
                 format!(
                     "{}: {error}",
                     i18n::text(language, "Storage error", "Ошибка хранилища")
@@ -218,7 +222,7 @@ fn analysis_summary(ui: &mut egui::Ui, analysis: &StorageAnalysis, language: Lan
                 analysis.skipped_directories
             ))
             .size(10.0)
-            .color(MUTED),
+            .color(WARNING),
         );
     }
 }
@@ -245,7 +249,7 @@ fn category_map(ui: &mut egui::Ui, analysis: &StorageAnalysis, language: Languag
     if total > 0 {
         let mut left = rect.left();
         let categories = ordered_categories(analysis);
-        for (index, category) in categories.iter().enumerate() {
+        for category in &categories {
             if category.bytes == 0 {
                 continue;
             }
@@ -255,19 +259,19 @@ fn category_map(ui: &mut egui::Ui, analysis: &StorageAnalysis, language: Languag
                 egui::pos2((left + width).min(rect.right()), rect.bottom()),
             );
             ui.painter()
-                .rect_filled(segment, 0.0, CATEGORY_COLORS[index]);
+                .rect_filled(segment, 0.0, category_color(category.category));
             left += width;
         }
     }
 
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
-        for (index, category) in ordered_categories(analysis).iter().enumerate() {
+        for category in ordered_categories(analysis) {
             ui.horizontal(|ui| {
                 let (marker, _) =
                     ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                 ui.painter()
-                    .circle_filled(marker.center(), 4.0, CATEGORY_COLORS[index]);
+                    .circle_filled(marker.center(), 4.0, category_color(category.category));
                 let (english, russian) = category_label(category.category);
                 ui.label(
                     egui::RichText::new(format!(
@@ -303,7 +307,7 @@ fn ordered_categories(analysis: &StorageAnalysis) -> Vec<&crate::storage::Catego
     .collect()
 }
 
-fn category_label(category: FileCategory) -> (&'static str, &'static str) {
+pub fn category_label(category: FileCategory) -> (&'static str, &'static str) {
     match category {
         FileCategory::Document => ("Documents", "Документы"),
         FileCategory::Image => ("Images", "Изображения"),
@@ -313,6 +317,19 @@ fn category_label(category: FileCategory) -> (&'static str, &'static str) {
         FileCategory::Code => ("Code", "Код"),
         FileCategory::Other => ("Other", "Другое"),
     }
+}
+
+pub fn category_color(category: FileCategory) -> egui::Color32 {
+    let index = match category {
+        FileCategory::Document => 0,
+        FileCategory::Image => 1,
+        FileCategory::Audio => 2,
+        FileCategory::Video => 3,
+        FileCategory::Archive => 4,
+        FileCategory::Code => 5,
+        FileCategory::Other => 6,
+    };
+    CATEGORY_COLORS[index]
 }
 
 fn largest_folders(ui: &mut egui::Ui, analysis: &StorageAnalysis, language: Language) {

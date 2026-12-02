@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use chrono::Utc;
 use rusqlite::{Connection, params};
 
+use crate::disks::DiskInfo;
 use crate::files::FileCategory;
 
 const CATEGORIES: [FileCategory; 7] = [
@@ -37,6 +38,32 @@ pub struct StorageAnalysis {
     pub skipped_directories: u64,
     pub categories: Vec<CategoryUsage>,
     pub large_folders: Vec<LargeFolder>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DriveSample {
+    pub captured_at: i64,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DriveHistory {
+    pub mount_point: String,
+    pub samples: Vec<DriveSample>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AnalysisSnapshot {
+    pub completed_at: i64,
+    pub categories: Vec<CategoryUsage>,
+    pub folders: Vec<LargeFolder>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PulseHistory {
+    pub drives: Vec<DriveHistory>,
+    pub analyses: Vec<AnalysisSnapshot>,
 }
 
 impl StorageAnalysis {
@@ -87,6 +114,8 @@ impl StorageStore {
                  );
                  CREATE INDEX IF NOT EXISTS drive_snapshots_mount_time
                      ON drive_snapshots (mount_point, captured_at);
+                 CREATE INDEX IF NOT EXISTS drive_snapshots_captured_at
+                     ON drive_snapshots (captured_at);
                  CREATE TABLE IF NOT EXISTS analysis_runs (
                      id INTEGER PRIMARY KEY,
                      completed_at INTEGER NOT NULL,
@@ -94,6 +123,8 @@ impl StorageStore {
                      total_bytes INTEGER NOT NULL,
                      skipped_directories INTEGER NOT NULL
                  );
+                 CREATE INDEX IF NOT EXISTS analysis_runs_completed_at
+                     ON analysis_runs (completed_at, id);
                  CREATE TABLE IF NOT EXISTS analysis_categories (
                      run_id INTEGER NOT NULL REFERENCES analysis_runs(id) ON DELETE CASCADE,
                      category TEXT NOT NULL,
@@ -116,33 +147,150 @@ impl StorageStore {
         Connection::open(&self.path).map_err(|error| error.to_string())
     }
 
-    pub fn record_drive_snapshot(
-        &self,
-        mount_point: &str,
-        total_bytes: u64,
-        available_bytes: u64,
-    ) -> Result<(), String> {
-        let connection = self.connection()?;
+    pub fn record_drive_snapshots(&self, disks: &[DiskInfo]) -> Result<bool, String> {
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
         let now = Utc::now().timestamp();
-        connection
-            .execute(
-                "INSERT INTO drive_snapshots
+        let mut inserted = false;
+        for disk in disks {
+            let count = transaction
+                .execute(
+                    "INSERT INTO drive_snapshots
                     (captured_at, mount_point, total_bytes, available_bytes)
                  SELECT ?1, ?2, ?3, ?4
                  WHERE NOT EXISTS (
                      SELECT 1 FROM drive_snapshots
                      WHERE mount_point = ?2 AND captured_at > ?5
                  )",
-                params![
-                    now,
-                    mount_point,
-                    to_sql_integer(total_bytes)?,
-                    to_sql_integer(available_bytes)?,
-                    now - 900
-                ],
+                    params![
+                        now,
+                        disk.mount_point,
+                        to_sql_integer(disk.total)?,
+                        to_sql_integer(disk.available)?,
+                        now - 900
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+            inserted |= count > 0;
+        }
+        transaction.commit().map_err(|error| error.to_string())?;
+        Ok(inserted)
+    }
+
+    pub fn load_pulse_history(&self, since: i64) -> Result<PulseHistory, String> {
+        let connection = self.connection()?;
+        let mut drives = BTreeMap::<String, Vec<DriveSample>>::new();
+        let mut drive_statement = connection
+            .prepare(
+                "SELECT mount_point, captured_at, total_bytes, available_bytes
+                 FROM drive_snapshots WHERE captured_at >= ?1
+                 ORDER BY mount_point, captured_at",
             )
             .map_err(|error| error.to_string())?;
-        Ok(())
+        let drive_rows = drive_statement
+            .query_map([since], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in drive_rows {
+            let (mount_point, captured_at, total, available) =
+                row.map_err(|error| error.to_string())?;
+            drives.entry(mount_point).or_default().push(DriveSample {
+                captured_at,
+                total_bytes: from_sql_integer(total)?,
+                available_bytes: from_sql_integer(available)?,
+            });
+        }
+
+        let mut analyses = BTreeMap::<i64, AnalysisSnapshot>::new();
+        let mut category_statement = connection
+            .prepare(
+                "SELECT ar.id, ar.completed_at, ac.category, ac.file_count, ac.bytes
+                 FROM analysis_runs ar
+                 JOIN analysis_categories ac ON ac.run_id = ar.id
+                 WHERE ar.completed_at >= ?1
+                 ORDER BY ar.completed_at, ar.id, ac.category",
+            )
+            .map_err(|error| error.to_string())?;
+        let category_rows = category_statement
+            .query_map([since], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in category_rows {
+            let (run_id, completed_at, key, file_count, bytes) =
+                row.map_err(|error| error.to_string())?;
+            let Some(category) = FileCategory::from_storage_key(&key) else {
+                continue;
+            };
+            analyses
+                .entry(run_id)
+                .or_insert_with(|| AnalysisSnapshot {
+                    completed_at,
+                    categories: Vec::new(),
+                    folders: Vec::new(),
+                })
+                .categories
+                .push(CategoryUsage {
+                    category,
+                    file_count: from_sql_integer(file_count)?,
+                    bytes: from_sql_integer(bytes)?,
+                });
+        }
+
+        let mut folder_statement = connection
+            .prepare(
+                "SELECT ar.id, af.path, af.bytes
+                 FROM analysis_runs ar
+                 JOIN analysis_folders af ON af.run_id = ar.id
+                 WHERE ar.completed_at >= ?1
+                 ORDER BY ar.completed_at, ar.id, af.bytes DESC",
+            )
+            .map_err(|error| error.to_string())?;
+        let folder_rows = folder_statement
+            .query_map([since], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in folder_rows {
+            let (run_id, path, bytes) = row.map_err(|error| error.to_string())?;
+            if let Some(snapshot) = analyses.get_mut(&run_id) {
+                snapshot.folders.push(LargeFolder {
+                    path: PathBuf::from(path),
+                    bytes: from_sql_integer(bytes)?,
+                });
+            }
+        }
+
+        let mut analyses: Vec<_> = analyses.into_values().collect();
+        analyses.sort_by_key(|snapshot| snapshot.completed_at);
+        Ok(PulseHistory {
+            drives: drives
+                .into_iter()
+                .map(|(mount_point, samples)| DriveHistory {
+                    mount_point,
+                    samples,
+                })
+                .collect(),
+            analyses,
+        })
     }
 
     pub fn save_analysis(&self, analysis: &StorageAnalysis) -> Result<(), String> {
@@ -430,6 +578,76 @@ mod tests {
         assert_eq!(restored.skipped_directories, analysis.skipped_directories);
         assert_eq!(restored.categories[0].bytes, 42);
         assert_eq!(restored.large_folders[0].bytes, 42);
+
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn samples_drive_capacity_and_loads_category_and_folder_history() {
+        let root = std::env::temp_dir().join(format!(
+            "elora-pulse-db-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = StorageStore::open_at(root.join("storage.db")).unwrap();
+        let disk = |available| DiskInfo {
+            title: "Test".to_string(),
+            mount_point: "T:\\".to_string(),
+            device_name: "test".to_string(),
+            kind: "Test".to_string(),
+            file_system: "test".to_string(),
+            total: 100,
+            available,
+            removable: false,
+        };
+
+        assert!(store.record_drive_snapshots(&[disk(60)]).unwrap());
+        assert!(!store.record_drive_snapshots(&[disk(50)]).unwrap());
+        let old_sample = Utc::now().timestamp() - 901;
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE drive_snapshots SET captured_at = ?1 WHERE mount_point = ?2",
+                params![old_sample, "T:\\"],
+            )
+            .unwrap();
+        assert!(store.record_drive_snapshots(&[disk(50)]).unwrap());
+
+        let now = Utc::now().timestamp();
+        for (completed_at, bytes) in [(now - 60, 10), (now, 20)] {
+            store
+                .save_analysis(&StorageAnalysis {
+                    completed_at,
+                    file_count: 1,
+                    total_bytes: bytes,
+                    skipped_directories: 0,
+                    categories: vec![CategoryUsage {
+                        category: FileCategory::Document,
+                        file_count: 1,
+                        bytes,
+                    }],
+                    large_folders: vec![LargeFolder {
+                        path: PathBuf::from("T:\\Projects"),
+                        bytes,
+                    }],
+                })
+                .unwrap();
+        }
+
+        let history = store.load_pulse_history(now - 30 * 24 * 60 * 60).unwrap();
+        assert_eq!(history.drives.len(), 1);
+        assert_eq!(history.drives[0].samples.len(), 2);
+        assert!(
+            history.drives[0].samples[1].available_bytes
+                < history.drives[0].samples[0].available_bytes
+        );
+        assert_eq!(history.analyses.len(), 2);
+        assert_eq!(history.analyses[0].categories[0].bytes, 10);
+        assert_eq!(history.analyses[1].categories[0].bytes, 20);
+        assert_eq!(history.analyses[1].folders[0].bytes, 20);
 
         drop(store);
         std::fs::remove_dir_all(root).unwrap();

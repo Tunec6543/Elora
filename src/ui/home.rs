@@ -6,12 +6,13 @@ use eframe::egui;
 use crate::disks::DiskInfo;
 use crate::i18n::{self, Language};
 use crate::nav::Place;
-use crate::storage::StorageAnalysis;
+use crate::storage::{PulseHistory, StorageAnalysis};
 use crate::theme::{
     self, ACCENT, ACCENT_SOFT, BACKGROUND, BORDER, CONTROL_RADIUS, HOVER, MUTED, TEXT, WHITE,
 };
 use crate::ui::disk_card;
 use crate::ui::icons::{self, Icon};
+use crate::ui::pulse::{self, PulseViewState};
 use crate::ui::storage_intelligence;
 
 /// Действия, которые главная страница запрашивает у приложения.
@@ -25,6 +26,10 @@ pub struct StorageState<'a> {
     pub analysis: Option<&'a StorageAnalysis>,
     pub scanning: bool,
     pub error: Option<&'a str>,
+    pub pulse_history: Option<&'a PulseHistory>,
+    pub pulse_loading: bool,
+    pub pulse_error: Option<&'a str>,
+    pub pulse_state: &'a mut PulseViewState,
 }
 
 /// Главная страница.
@@ -32,6 +37,7 @@ pub fn show(
     ui: &mut egui::Ui,
     disks: &[DiskInfo],
     error: Option<&str>,
+    drive_scanning: bool,
     storage: StorageState<'_>,
     places: &[Place],
     language: Language,
@@ -39,7 +45,7 @@ pub fn show(
     let mut action = None;
 
     egui::ScrollArea::vertical().show(ui, |ui| {
-        header(ui, language);
+        header(ui, disks, drive_scanning, error, language);
         ui.add_space(18.0);
 
         storage_summary(ui, disks, language);
@@ -57,6 +63,16 @@ pub fn show(
         }
         ui.add_space(14.0);
 
+        pulse::show(
+            ui,
+            storage.pulse_history,
+            storage.pulse_state,
+            storage.pulse_loading,
+            storage.pulse_error,
+            language,
+        );
+        ui.add_space(14.0);
+
         if let Some(path) = quick_access(ui, places, language) {
             action = Some(HomeAction::OpenFolder(path));
         }
@@ -71,7 +87,13 @@ pub fn show(
 }
 
 // Заголовок страницы.
-fn header(ui: &mut egui::Ui, language: Language) {
+fn header(
+    ui: &mut egui::Ui,
+    disks: &[DiskInfo],
+    drive_scanning: bool,
+    error: Option<&str>,
+    language: Language,
+) {
     let hour = chrono::Local::now().hour();
     let greeting = if hour < 12 {
         i18n::text(language, "Good morning", "Доброе утро")
@@ -81,23 +103,65 @@ fn header(ui: &mut egui::Ui, language: Language) {
         i18n::text(language, "Good evening", "Добрый вечер")
     };
 
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.heading(
-                egui::RichText::new(greeting)
-                    .size(26.0)
-                    .strong()
-                    .color(TEXT),
-            );
-            ui.label(
-                egui::RichText::new(i18n::text(
+    ui.vertical(|ui| {
+        ui.heading(
+            egui::RichText::new(greeting)
+                .size(26.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.label(
+            egui::RichText::new(i18n::text(
+                language,
+                "Browse, organize, and manage your files.",
+                "Просматривайте, упорядочивайте и управляйте файлами.",
+            ))
+            .color(MUTED),
+        );
+        ui.add_space(8.0);
+
+        let (status, color) = if drive_scanning {
+            (
+                i18n::text(language, "Checking connected drives", "Проверка дисков").to_owned(),
+                crate::theme::INFO,
+            )
+        } else if error.is_some() {
+            (
+                i18n::text(
                     language,
-                    "Browse, organize, and manage your files.",
-                    "Просматривайте, упорядочивайте и управляйте файлами.",
-                ))
-                .color(MUTED),
-            );
-        });
+                    "Drive scan needs attention",
+                    "Проверьте сканирование дисков",
+                )
+                .to_owned(),
+                crate::theme::CRITICAL,
+            )
+        } else if disks.is_empty() {
+            (
+                i18n::text(language, "No drives connected", "Нет подключённых дисков").to_owned(),
+                MUTED,
+            )
+        } else {
+            (
+                format!(
+                    "{}: {}",
+                    i18n::text(language, "Connected drives", "Подключено дисков"),
+                    disks.len()
+                ),
+                crate::theme::SUCCESS,
+            )
+        };
+        egui::Frame::new()
+            .fill(WHITE)
+            .corner_radius(theme::CONTROL_RADIUS)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (indicator, _) =
+                        ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+                    ui.painter().circle_filled(indicator.center(), 3.5, color);
+                    ui.label(egui::RichText::new(status).size(11.0).color(TEXT));
+                });
+            });
     });
 }
 
@@ -120,26 +184,42 @@ fn storage_summary(ui: &mut egui::Ui, disks: &[DiskInfo], language: Language) {
         ui.horizontal_wrapped(|ui| {
             disk_card::summary_metric(
                 ui,
-                i18n::text(language, "Storage", "Хранилище"),
-                format!("{:.1} GB", crate::format::format_gb(total)),
+                i18n::text(language, "Used", "Занято"),
+                format!("{:.1} GB", crate::format::format_gb(used)),
                 ACCENT,
-                17.0,
+                20.0,
             );
-            ui.add_space(24.0);
+            ui.add_space(18.0);
             disk_card::summary_metric(
                 ui,
-                i18n::text(language, "Available", "Свободно"),
+                i18n::text(language, "Capacity", "Ёмкость"),
+                format!("{:.1} GB", crate::format::format_gb(total)),
+                TEXT,
+                16.0,
+            );
+            ui.add_space(18.0);
+            disk_card::summary_metric(
+                ui,
+                i18n::text(language, "Free", "Свободно"),
                 format!("{:.1} GB", crate::format::format_gb(available)),
                 TEXT,
-                17.0,
+                16.0,
             );
-            ui.add_space(24.0);
+            ui.add_space(18.0);
             disk_card::summary_metric(
                 ui,
-                i18n::text(language, "In use", "Используется"),
+                i18n::text(language, "Filled", "Заполнено"),
                 format!("{:.0}%", used_ratio * 100.0),
                 MUTED,
-                17.0,
+                16.0,
+            );
+            ui.add_space(18.0);
+            disk_card::summary_metric(
+                ui,
+                i18n::text(language, "Drives", "Диски"),
+                disks.len().to_string(),
+                TEXT,
+                16.0,
             );
         });
         ui.add_space(8.0);

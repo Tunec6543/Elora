@@ -34,7 +34,7 @@ pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32, language: Langu
     let animated_used = (animated_ratio * disk.total as f32) as u64;
 
     // Рисуем карточку
-    let response = theme::surface_frame(egui::Margin::same(24)).show(ui, |ui| {
+    let response = theme::surface_frame(egui::Margin::same(18)).show(ui, |ui| {
         ui.vertical(|ui| {
             ui.set_min_width(card_width);
             ui.set_max_width(card_width);
@@ -69,7 +69,7 @@ pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32, language: Langu
                 });
             });
 
-            ui.add_space(24.0);
+            ui.add_space(16.0);
 
             // Использованное пространство
             ui.horizontal(|ui| {
@@ -114,7 +114,7 @@ pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32, language: Langu
                 );
             });
 
-            ui.add_space(24.0);
+            ui.add_space(16.0);
             ui.separator();
             ui.add_space(12.0);
 

@@ -4,7 +4,7 @@ use eframe::egui;
 
 use crate::disks::DiskInfo;
 use crate::i18n::{self, Language};
-use crate::theme::{self, ACCENT, MUTED, TEXT};
+use crate::theme::{self, ACCENT, CRITICAL, MUTED, TEXT};
 use crate::ui::disk_card;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -94,7 +94,7 @@ pub fn show(
         if let Some(error) = error {
             theme::surface_frame(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
                 ui.colored_label(
-                    ACCENT,
+                    CRITICAL,
                     format!(
                         "{}: {error}",
                         i18n::text(language, "Drive scan failed", "Ошибка сканирования дисков")

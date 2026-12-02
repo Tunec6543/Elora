@@ -12,7 +12,6 @@ mod ui;
 
 use app::EloraApp;
 use eframe::egui;
-use theme::{ACCENT, ACCENT_SOFT, BACKGROUND, BORDER, HOVER, WHITE};
 
 fn main() -> eframe::Result {
     std::panic::set_hook(Box::new(|panic| {
@@ -49,27 +48,7 @@ fn main() -> eframe::Result {
         "Elora",
         options,
         Box::new(|cc| {
-            let mut visuals = egui::Visuals::light();
-            visuals.panel_fill = BACKGROUND;
-            visuals.window_fill = WHITE;
-            visuals.selection.bg_fill = ACCENT_SOFT;
-            visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT);
-            visuals.widgets.inactive.bg_fill = WHITE;
-            visuals.widgets.inactive.weak_bg_fill = ACCENT_SOFT;
-            visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER);
-            visuals.widgets.hovered.bg_fill = HOVER;
-            visuals.widgets.hovered.weak_bg_fill = HOVER;
-            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT_SOFT);
-            visuals.widgets.active.bg_fill = ACCENT_SOFT;
-            visuals.widgets.active.weak_bg_fill = ACCENT_SOFT;
-            visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, ACCENT);
-            visuals.widgets.open = visuals.widgets.hovered;
-            cc.egui_ctx.set_visuals(visuals);
-            cc.egui_ctx.global_style_mut(|style| {
-                style.animation_time = theme::SHORT_MOTION;
-                style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-                style.spacing.button_padding = egui::vec2(10.0, 6.0);
-            });
+            theme::apply(&cc.egui_ctx);
             Ok(Box::new(EloraApp::new()))
         }),
     )
