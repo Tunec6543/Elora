@@ -54,11 +54,11 @@ pub fn show(
     let mut action = None;
 
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
                 ui.heading(
                     egui::RichText::new(i18n::text(language, "Drives", "Диски"))
-                        .size(26.0)
+                        .size(theme::PAGE_TITLE_SIZE)
                         .strong()
                         .color(TEXT),
                 );
@@ -92,15 +92,14 @@ pub fn show(
         ui.add_space(14.0);
 
         if let Some(error) = error {
-            theme::surface_frame(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
-                ui.colored_label(
-                    CRITICAL,
-                    format!(
-                        "{}: {error}",
-                        i18n::text(language, "Drive scan failed", "Ошибка сканирования дисков")
-                    ),
-                );
-            });
+            theme::notice(
+                ui,
+                &format!(
+                    "{}: {error}",
+                    i18n::text(language, "Drive scan failed", "Ошибка сканирования дисков")
+                ),
+                CRITICAL,
+            );
             ui.add_space(14.0);
         }
 
@@ -199,21 +198,19 @@ pub fn show(
         }
 
         if visible.is_empty() {
-            theme::surface_frame(egui::Margin::same(20)).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new(if disks.is_empty() {
-                        i18n::text(language, "No drives found.", "Накопители не обнаружены.")
-                    } else {
-                        i18n::text(
-                            language,
-                            "No drives match the current filters.",
-                            "Ни один накопитель не соответствует фильтрам.",
-                        )
-                    })
-                    .color(MUTED),
-                );
-            });
+            theme::notice(
+                ui,
+                if disks.is_empty() {
+                    i18n::text(language, "No drives found.", "Накопители не обнаружены.")
+                } else {
+                    i18n::text(
+                        language,
+                        "No drives match the current filters.",
+                        "Ни один накопитель не соответствует фильтрам.",
+                    )
+                },
+                MUTED,
+            );
         } else {
             disk_grid(ui, &visible, language, &mut action);
         }
@@ -236,7 +233,7 @@ fn storage_summary(ui: &mut egui::Ui, disks: &[DiskInfo], language: Language) {
         ui.horizontal_wrapped(|ui| {
             disk_card::summary_metric(
                 ui,
-                i18n::text(language, "DRIVES", "ДИСКИ"),
+                i18n::text(language, "Drives", "Диски"),
                 disks.len().to_string(),
                 TEXT,
                 18.0,
@@ -244,7 +241,7 @@ fn storage_summary(ui: &mut egui::Ui, disks: &[DiskInfo], language: Language) {
             ui.add_space(32.0);
             disk_card::summary_metric(
                 ui,
-                i18n::text(language, "TOTAL STORAGE", "ВСЕГО"),
+                i18n::text(language, "Total storage", "Всего"),
                 format!("{:.1} GB", crate::format::format_gb(total)),
                 ACCENT,
                 18.0,
@@ -252,7 +249,7 @@ fn storage_summary(ui: &mut egui::Ui, disks: &[DiskInfo], language: Language) {
             ui.add_space(32.0);
             disk_card::summary_metric(
                 ui,
-                i18n::text(language, "AVAILABLE", "СВОБОДНО"),
+                i18n::text(language, "Available", "Свободно"),
                 format!("{:.1} GB", crate::format::format_gb(available)),
                 TEXT,
                 18.0,
@@ -260,7 +257,7 @@ fn storage_summary(ui: &mut egui::Ui, disks: &[DiskInfo], language: Language) {
             ui.add_space(32.0);
             disk_card::summary_metric(
                 ui,
-                i18n::text(language, "IN USE", "ИСПОЛЬЗУЕТСЯ"),
+                i18n::text(language, "In use", "Используется"),
                 format!("{:.0}%", used_ratio * 100.0),
                 MUTED,
                 18.0,

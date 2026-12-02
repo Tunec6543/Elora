@@ -6,6 +6,7 @@ mod format;
 mod i18n;
 mod nav;
 mod preferences;
+mod search;
 mod storage;
 mod theme;
 mod ui;

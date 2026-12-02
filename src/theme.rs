@@ -17,6 +17,9 @@ pub const SURFACE_RADIUS: f32 = 18.0;
 pub const CONTROL_RADIUS: f32 = 10.0;
 pub const SHORT_MOTION: f32 = 0.16;
 pub const PAGE_MOTION: f32 = 0.22;
+pub const PAGE_TITLE_SIZE: f32 = 26.0;
+pub const SECTION_TITLE_SIZE: f32 = 18.0;
+pub const META_TEXT_SIZE: f32 = 11.0;
 
 pub fn apply(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::light();
@@ -48,4 +51,27 @@ pub fn surface_frame(inner_margin: egui::Margin) -> egui::Frame {
         .corner_radius(SURFACE_RADIUS)
         .inner_margin(inner_margin)
         .stroke(egui::Stroke::new(1.0, BORDER))
+}
+
+pub fn notice(ui: &mut egui::Ui, message: &str, color: Color32) {
+    state_frame(color).show(ui, |ui| {
+        ui.label(egui::RichText::new(message).color(color));
+    });
+}
+
+pub fn loading_notice(ui: &mut egui::Ui, message: &str) {
+    state_frame(INFO).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(egui::RichText::new(message).color(MUTED));
+        });
+    });
+}
+
+fn state_frame(color: Color32) -> egui::Frame {
+    egui::Frame::new()
+        .fill(WHITE.lerp_to_gamma(color, 0.06))
+        .corner_radius(CONTROL_RADIUS)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .stroke(egui::Stroke::new(1.0, BORDER.lerp_to_gamma(color, 0.28)))
 }

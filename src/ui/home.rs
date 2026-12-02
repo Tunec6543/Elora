@@ -48,9 +48,6 @@ pub fn show(
         header(ui, disks, drive_scanning, error, language);
         ui.add_space(18.0);
 
-        storage_summary(ui, disks, language);
-        ui.add_space(14.0);
-
         if storage_intelligence::show(
             ui,
             disks,
@@ -61,6 +58,9 @@ pub fn show(
         ) {
             action = Some(HomeAction::AnalyzeStorage);
         }
+        ui.add_space(14.0);
+
+        storage_summary(ui, disks, language);
         ui.add_space(14.0);
 
         pulse::show(
@@ -106,7 +106,7 @@ fn header(
     ui.vertical(|ui| {
         ui.heading(
             egui::RichText::new(greeting)
-                .size(26.0)
+                .size(theme::PAGE_TITLE_SIZE)
                 .strong()
                 .color(TEXT),
         );
@@ -241,7 +241,7 @@ fn quick_access(
     theme::surface_frame(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                egui::RichText::new(i18n::text(language, "QUICK ACCESS", "БЫСТРЫЙ ДОСТУП"))
+                egui::RichText::new(i18n::text(language, "Quick access", "Быстрый доступ"))
                     .size(10.0)
                     .strong()
                     .color(MUTED),
@@ -355,7 +355,7 @@ fn drives_panel(
     let mut result = None;
 
     theme::surface_frame(egui::Margin::same(20)).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
                 ui.label(
                     egui::RichText::new(i18n::text(language, "Your Drives", "Ваши диски"))
@@ -399,24 +399,22 @@ fn drives_panel(
         ui.add_space(18.0);
 
         if let Some(error) = error {
-            ui.colored_label(
-                ACCENT,
-                format!(
+            theme::notice(
+                ui,
+                &format!(
                     "{}: {error}",
                     i18n::text(language, "Drive scan failed", "Ошибка сканирования дисков")
                 ),
+                crate::theme::CRITICAL,
             );
             ui.add_space(8.0);
         }
 
         if disks.is_empty() && error.is_none() {
-            ui.label(
-                egui::RichText::new(i18n::text(
-                    language,
-                    "No drives found.",
-                    "Накопители не обнаружены.",
-                ))
-                .color(MUTED),
+            theme::notice(
+                ui,
+                i18n::text(language, "No drives found.", "Накопители не обнаружены."),
+                MUTED,
             );
         } else {
             if let Some(path) = disk_grid(ui, disks, language) {

@@ -2,7 +2,7 @@ use eframe::egui;
 
 use crate::i18n::{self, Language};
 use crate::preferences::Preferences;
-use crate::theme::{self, ACCENT_SOFT, MUTED, TEXT};
+use crate::theme::{self, ACCENT_SOFT, CRITICAL, MUTED, TEXT, WARNING};
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -10,7 +10,7 @@ pub fn show(
     settings_notice: Option<&str>,
     recovered_settings: bool,
 ) -> Option<Preferences> {
-    let mut updated = preferences;
+    let mut updated = preferences.clone();
     egui::ScrollArea::vertical().show(ui, |ui| {
         theme::surface_frame(egui::Margin::same(20))
             .show(ui, |ui| {
@@ -21,7 +21,7 @@ pub fn show(
                         "Settings",
                         "Настройки",
                     ))
-                    .size(18.0)
+                    .size(theme::PAGE_TITLE_SIZE)
                     .strong()
                     .color(TEXT),
                 );
@@ -39,8 +39,8 @@ pub fn show(
                 ui.label(
                     egui::RichText::new(i18n::text(
                         preferences.language,
-                        "PREFERENCES",
-                        "ПАРАМЕТРЫ",
+                        "Preferences",
+                        "Параметры",
                     ))
                     .size(11.0)
                     .strong()
@@ -85,13 +85,9 @@ pub fn show(
                     } else {
                         error
                     };
-                    ui.colored_label(
-                        if recovered_settings {
-                            egui::Color32::from_rgb(150, 100, 25)
-                        } else {
-                            egui::Color32::from_rgb(180, 45, 35)
-                        },
-                        format!(
+                    theme::notice(
+                        ui,
+                        &format!(
                             "{}: {message}",
                             i18n::text(
                                 preferences.language,
@@ -107,6 +103,11 @@ pub fn show(
                                 }
                             )
                         ),
+                        if recovered_settings {
+                            WARNING
+                        } else {
+                            CRITICAL
+                        },
                     );
                 }
 
@@ -114,8 +115,8 @@ pub fn show(
                 ui.label(
                     egui::RichText::new(i18n::text(
                         preferences.language,
-                        "KEYBOARD SHORTCUTS",
-                        "СОЧЕТАНИЯ КЛАВИШ",
+                        "Keyboard shortcuts",
+                        "Сочетания клавиш",
                     ))
                     .size(11.0)
                     .strong()

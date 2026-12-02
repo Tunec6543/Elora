@@ -7,8 +7,8 @@ use crate::files::{FileEntry, SortKey};
 use crate::format::{format_modified, format_size};
 use crate::i18n::{self, Language};
 use crate::theme::{
-    self, ACCENT, ACCENT_SOFT, BACKGROUND, BORDER, HOVER, MUTED, PAGE_MOTION, SHORT_MOTION, TEXT,
-    WHITE,
+    self, ACCENT, ACCENT_SOFT, BACKGROUND, BORDER, CRITICAL, HOVER, MUTED, PAGE_MOTION,
+    SHORT_MOTION, TEXT, WHITE,
 };
 use crate::ui::file_icon::FileIconCache;
 use crate::ui::icons::{self, Icon};
@@ -62,18 +62,12 @@ pub fn show(
 
         match &browser.state {
             LoadState::Loading { .. } => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        egui::RichText::new(i18n::text(language, "Loading…", "Загрузка…"))
-                            .color(MUTED),
-                    );
-                });
+                theme::loading_notice(ui, i18n::text(language, "Loading…", "Загрузка…"));
             }
             LoadState::Failed(error) => {
-                ui.colored_label(
-                    ACCENT,
-                    format!(
+                theme::notice(
+                    ui,
+                    &format!(
                         "{}: {error}",
                         i18n::text(
                             language,
@@ -81,6 +75,7 @@ pub fn show(
                             "Не удалось открыть папку"
                         )
                     ),
+                    CRITICAL,
                 );
             }
             LoadState::Ready(entries) => {
@@ -94,22 +89,16 @@ pub fn show(
                         .count()
                 };
                 if entries.is_empty() {
-                    ui.label(
-                        egui::RichText::new(i18n::text(
-                            language,
-                            "Folder is empty.",
-                            "Папка пуста.",
-                        ))
-                        .color(MUTED),
+                    theme::notice(
+                        ui,
+                        i18n::text(language, "Folder is empty.", "Папка пуста."),
+                        MUTED,
                     );
                 } else if visible_count == 0 {
-                    ui.label(
-                        egui::RichText::new(i18n::text(
-                            language,
-                            "No matches found.",
-                            "Ничего не найдено.",
-                        ))
-                        .color(MUTED),
+                    theme::notice(
+                        ui,
+                        i18n::text(language, "No matches found.", "Ничего не найдено."),
+                        MUTED,
                     );
                 } else {
                     file_list(ui, browser, entries, file_icons, language, &mut action);

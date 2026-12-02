@@ -15,6 +15,7 @@ use crate::theme::{self, BACKGROUND};
 use crate::ui::drives::{self, DrivesAction, DrivesState};
 use crate::ui::folder::{self, FolderAction};
 use crate::ui::home::{self, HomeAction};
+use crate::ui::search::{self, SearchAction, SearchPageState};
 use crate::ui::{file_icon::FileIconCache, placeholder, settings, sidebar};
 
 type OperationResult = (PathBuf, Result<(String, Option<PathBuf>), String>);
@@ -47,6 +48,7 @@ pub struct EloraApp {
     preferences_recovery: bool,
     page_transition_started: Instant,
     drives_state: DrivesState,
+    search: SearchPageState,
 }
 
 impl EloraApp {
@@ -67,6 +69,7 @@ impl EloraApp {
                 }
                 Err(error) => (Preferences::default(), Some(error.to_string()), false),
             };
+        let search = SearchPageState::from_preferences(&preferences);
         let file_icons = FileIconCache::new();
 
         Self {
@@ -93,6 +96,7 @@ impl EloraApp {
             preferences_recovery,
             page_transition_started: Instant::now(),
             drives_state: DrivesState::default(),
+            search,
         }
     }
 
@@ -543,6 +547,38 @@ impl EloraApp {
             self.spawn_operation(ctx, directory, job);
         }
     }
+
+    fn apply_search_action(&mut self, action: SearchAction, ctx: &egui::Context) {
+        match action {
+            SearchAction::Start => self
+                .search
+                .start(&self.disks, ctx, self.preferences.language),
+            SearchAction::Cancel => self.search.cancel(),
+            SearchAction::ClearResults => self.search.clear_results(self.preferences.language),
+            SearchAction::Open(path) => files::open_with_default_app(path),
+            SearchAction::OpenLocation(path) => {
+                std::thread::spawn(move || {
+                    if let Err(error) = opener::reveal(&path) {
+                        eprintln!(
+                            "Не удалось открыть расположение {}: {error}",
+                            path.display()
+                        );
+                    }
+                });
+            }
+            SearchAction::Copy(path) => {
+                ctx.copy_text(path.display().to_string());
+                self.search.status = Some(
+                    i18n::text(
+                        self.preferences.language,
+                        "Path copied to clipboard.",
+                        "Путь скопирован в буфер обмена.",
+                    )
+                    .to_string(),
+                );
+            }
+        }
+    }
 }
 
 // Горячие клавиши страницы папки:
@@ -769,6 +805,8 @@ impl eframe::App for EloraApp {
         if let Some(browser) = &mut self.browser {
             browser.poll();
         }
+        self.search
+            .poll(ui.ctx(), self.preferences.language, &self.disks);
         if self.file_icons.poll(ui.ctx()) {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
@@ -777,6 +815,7 @@ impl eframe::App for EloraApp {
         let mut home_action: Option<HomeAction> = None;
         let mut drives_action: Option<DrivesAction> = None;
         let mut folder_action: Option<FolderAction> = None;
+        let mut search_action: Option<SearchAction> = None;
         let mut updated_preferences: Option<Preferences> = None;
 
         egui::CentralPanel::default()
@@ -849,10 +888,18 @@ impl eframe::App for EloraApp {
                                         self.preferences.language,
                                     );
                                 }
+                                (Page::Search, _) => {
+                                    search_action = search::show(
+                                        ui,
+                                        &mut self.search,
+                                        &self.disks,
+                                        self.preferences.language,
+                                    );
+                                }
                                 (Page::Settings, _) => {
                                     updated_preferences = settings::show(
                                         ui,
-                                        self.preferences,
+                                        self.preferences.clone(),
                                         self.preferences_error.as_deref(),
                                         self.preferences_recovery,
                                     );
@@ -881,6 +928,32 @@ impl eframe::App for EloraApp {
         let ctx = ui.ctx().clone();
         let mut changed = false;
 
+        let search_drives = self.search.persisted_drives();
+        if self.preferences.search_all_drives != self.search.all_drives
+            || self.preferences.search_drives != search_drives
+        {
+            self.preferences.search_all_drives = self.search.all_drives;
+            self.preferences.search_drives = search_drives;
+            match self.preferences.save() {
+                Ok(()) => {
+                    self.preferences_error = None;
+                    self.search.selection_error = None;
+                }
+                Err(error) => {
+                    self.preferences_error = Some(error.to_string());
+                    self.search.selection_error = Some(format!(
+                        "{}: {error}",
+                        i18n::text(
+                            self.preferences.language,
+                            "Could not save search drive selection",
+                            "Не удалось сохранить выбор дисков поиска"
+                        )
+                    ));
+                }
+            }
+            changed = true;
+        }
+
         if folder_action.is_none() && self.page == Page::Folder {
             if let Some(browser) = &self.browser {
                 folder_action = folder_shortcut(&ctx, browser);
@@ -908,6 +981,10 @@ impl eframe::App for EloraApp {
         }
         if let Some(action) = folder_action {
             self.apply_folder_action(action, &ctx);
+            changed = true;
+        }
+        if let Some(action) = search_action {
+            self.apply_search_action(action, &ctx);
             changed = true;
         }
 

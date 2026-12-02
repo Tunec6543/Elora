@@ -5,7 +5,7 @@ use eframe::egui;
 use crate::format::format_size;
 use crate::i18n::{self, Language};
 use crate::storage::{AnalysisSnapshot, PulseHistory};
-use crate::theme::{self, ACCENT, ACCENT_SOFT, CRITICAL, MUTED, TEXT};
+use crate::theme::{self, ACCENT, BACKGROUND, CRITICAL, MUTED, SUCCESS, TEXT};
 use crate::ui::storage_intelligence;
 
 const DAY_SECONDS: i64 = 24 * 60 * 60;
@@ -73,11 +73,11 @@ pub fn show(
     language: Language,
 ) {
     theme::surface_frame(egui::Margin::same(18)).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
                 ui.label(
                     egui::RichText::new(i18n::text(language, "Storage Pulse", "Пульс хранилища"))
-                        .size(18.0)
+                        .size(theme::SECTION_TITLE_SIZE)
                         .strong()
                         .color(TEXT),
                 );
@@ -87,7 +87,7 @@ pub fn show(
                         "Space usage and growth over time",
                         "Использование и рост занятого места",
                     ))
-                    .size(11.0)
+                    .size(theme::META_TEXT_SIZE)
                     .color(MUTED),
                 );
             });
@@ -105,35 +105,38 @@ pub fn show(
 
         ui.add_space(14.0);
         if let Some(error) = error {
-            ui.colored_label(
-                CRITICAL,
-                format!(
+            theme::notice(
+                ui,
+                &format!(
                     "{}: {error}",
                     i18n::text(language, "History unavailable", "История недоступна")
                 ),
+                CRITICAL,
             );
             ui.add_space(8.0);
         }
 
+        if loading {
+            theme::loading_notice(
+                ui,
+                i18n::text(
+                    language,
+                    "Refreshing storage history…",
+                    "Обновление истории накопителей…",
+                ),
+            );
+        }
+
         let Some(history) = history else {
-            if loading {
-                ui.spinner();
-                ui.label(
-                    egui::RichText::new(i18n::text(
-                        language,
-                        "Loading storage history…",
-                        "Загрузка истории накопителей…",
-                    ))
-                    .color(MUTED),
-                );
-            } else if error.is_none() {
-                ui.label(
-                    egui::RichText::new(i18n::text(
+            if !loading && error.is_none() {
+                theme::notice(
+                    ui,
+                    i18n::text(
                         language,
                         "Storage history will appear after the first background update.",
                         "История появится после первого фонового обновления.",
-                    ))
-                    .color(MUTED),
+                    ),
+                    MUTED,
                 );
             }
             return;
@@ -155,13 +158,14 @@ pub fn show(
         }
 
         if drives.is_empty() {
-            ui.label(
-                egui::RichText::new(i18n::text(
+            theme::notice(
+                ui,
+                i18n::text(
                     language,
                     "No drive snapshots in this period yet. Snapshots are collected in the background.",
                     "За этот период снимков дисков пока нет. Снимки собираются в фоне.",
-                ))
-                .color(MUTED),
+                ),
+                MUTED,
             );
         } else {
             ui.horizontal(|ui| {
@@ -214,27 +218,27 @@ fn show_drive_history(
         ui.horizontal_wrapped(|ui| {
             metric(
                 ui,
-                i18n::text(language, "USED NOW", "ЗАНЯТО"),
+                i18n::text(language, "Used now", "Занято"),
                 format_size(trend.current_used),
             );
             ui.add_space(18.0);
             metric(
                 ui,
-                i18n::text(language, "FREE NOW", "СВОБОДНО"),
+                i18n::text(language, "Free now", "Свободно"),
                 format_size(trend.current_free),
             );
             ui.add_space(18.0);
             metric(
                 ui,
-                i18n::text(language, "CHANGE / DAY", "ИЗМЕНЕНИЕ / ДЕНЬ"),
+                i18n::text(language, "Change / day", "Изменение / день"),
                 format_signed_size(trend.change_per_day),
             );
             ui.add_space(18.0);
             let (label, color) = indicator_text(trend.indicator, language);
             ui.vertical(|ui| {
                 ui.label(
-                    egui::RichText::new(i18n::text(language, "PULSE", "СОСТОЯНИЕ"))
-                        .size(10.0)
+                    egui::RichText::new(i18n::text(language, "Status", "Состояние"))
+                        .size(theme::META_TEXT_SIZE)
                         .color(MUTED),
                 );
                 ui.label(egui::RichText::new(label).strong().color(color));
@@ -247,7 +251,7 @@ fn show_drive_history(
                 i18n::text(language, "Change in period", "Изменение за период"),
                 format_signed_size(trend.change as f64)
             ))
-            .size(10.0)
+            .size(theme::META_TEXT_SIZE)
             .color(MUTED),
         );
     } else {
@@ -262,6 +266,16 @@ fn show_drive_history(
     }
 
     ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(i18n::text(
+            language,
+            "Drive usage over time",
+            "Использование диска во времени",
+        ))
+        .size(theme::META_TEXT_SIZE)
+        .strong()
+        .color(MUTED),
+    );
     let series = drive_series(samples, language);
     draw_chart(
         ui,
@@ -336,7 +350,7 @@ fn drive_series(samples: &[&crate::storage::DriveSample], language: Language) ->
         },
         ChartSeries {
             label: i18n::text(language, "Free", "Свободно").to_string(),
-            color: egui::Color32::from_rgb(92, 139, 134),
+            color: SUCCESS,
             values: free,
         },
     ]
@@ -365,8 +379,8 @@ fn show_analysis_history(
     ui.label(
         egui::RichText::new(i18n::text(
             language,
-            "CATEGORY AND FOLDER GROWTH",
-            "РОСТ КАТЕГОРИЙ И ПАПОК",
+            "Category and folder growth",
+            "Рост категорий и папок",
         ))
         .size(10.0)
         .strong()
@@ -374,13 +388,14 @@ fn show_analysis_history(
     );
     ui.add_space(8.0);
     if analyses.len() < 2 {
-        ui.label(
-            egui::RichText::new(i18n::text(
+        theme::notice(
+            ui,
+            i18n::text(
                 language,
                 "Run storage analysis at least twice in this period to compare file categories and folders.",
                 "Запустите анализ хранилища минимум дважды за этот период, чтобы сравнить категории и папки.",
-            ))
-            .color(MUTED),
+            ),
+            MUTED,
         );
         return;
     }
@@ -434,8 +449,8 @@ fn show_folder_growth(ui: &mut egui::Ui, analyses: &[&AnalysisSnapshot], languag
     ui.label(
         egui::RichText::new(i18n::text(
             language,
-            "FASTEST-GROWING FOLDERS",
-            "БЫСТРОРАСТУЩИЕ ПАПКИ",
+            "Fastest-growing folders",
+            "Быстрорастущие папки",
         ))
         .size(10.0)
         .strong()
@@ -443,13 +458,14 @@ fn show_folder_growth(ui: &mut egui::Ui, analyses: &[&AnalysisSnapshot], languag
     );
     ui.add_space(4.0);
     if growth.is_empty() {
-        ui.label(
-            egui::RichText::new(i18n::text(
+        theme::notice(
+            ui,
+            i18n::text(
                 language,
                 "No growth among folders present in both analyses.",
                 "Рост папок, присутствующих в обоих анализах, не обнаружен.",
-            ))
-            .color(MUTED),
+            ),
+            MUTED,
         );
         return;
     }
@@ -506,13 +522,21 @@ fn draw_chart(
     language: Language,
 ) {
     let width = ui.available_width().max(1.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 152.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 5.0, ACCENT_SOFT);
-    let plot = rect.shrink2(egui::vec2(38.0, 20.0));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 160.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, theme::CONTROL_RADIUS, BACKGROUND);
+    let left_gutter = if width < 360.0 { 32.0 } else { 42.0 };
+    let plot = rect.shrink2(egui::vec2(left_gutter, 20.0));
     let maximum = maximum.max(1.0);
 
     for division in 0..=4 {
         let y = plot.bottom() - plot.height() * division as f32 / 4.0;
+        let tick_value = maximum * division as f64 / 4.0;
+        let tick_label = if maximum < 10.0 {
+            format!("{tick_value:.1}")
+        } else {
+            format!("{tick_value:.0}")
+        };
         ui.painter().line_segment(
             [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
             egui::Stroke::new(1.0, theme::BORDER),
@@ -520,7 +544,7 @@ fn draw_chart(
         ui.painter().text(
             egui::pos2(rect.left() + 2.0, y),
             egui::Align2::LEFT_CENTER,
-            format!("{:.0}", maximum * division as f64 / 4.0),
+            tick_label,
             egui::FontId::proportional(9.0),
             MUTED,
         );
@@ -623,10 +647,7 @@ fn indicator_text(indicator: PulseIndicator, language: Language) -> (&'static st
             i18n::text(language, "Usage increasing", "Использование растёт"),
             egui::Color32::from_rgb(221, 130, 77),
         ),
-        PulseIndicator::Stable => (
-            i18n::text(language, "Stable", "Стабильно"),
-            egui::Color32::from_rgb(92, 139, 134),
-        ),
+        PulseIndicator::Stable => (i18n::text(language, "Stable", "Стабильно"), SUCCESS),
         PulseIndicator::Decreasing => (
             i18n::text(language, "Usage decreasing", "Использование снижается"),
             egui::Color32::from_rgb(92, 139, 134),

@@ -56,7 +56,7 @@ pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32, language: Langu
                             i18n::text(language, "Drive", "Диск"),
                             disk.title
                         ))
-                        .size(18.0)
+                        .size(theme::SECTION_TITLE_SIZE)
                         .strong()
                         .color(TEXT),
                     );
@@ -120,8 +120,8 @@ pub fn show(ui: &mut egui::Ui, disk: &DiskInfo, card_width: f32, language: Langu
 
             // Технические характеристики
             ui.label(
-                egui::RichText::new(i18n::text(language, "DETAILS", "ХАРАКТЕРИСТИКИ"))
-                    .size(11.0)
+                egui::RichText::new(i18n::text(language, "Details", "Характеристики"))
+                    .size(theme::META_TEXT_SIZE)
                     .strong()
                     .color(MUTED),
             );

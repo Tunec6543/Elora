@@ -17,6 +17,7 @@ pub enum Icon {
     ArrowLeft,
     ArrowRight,
     ArrowUp,
+    Search,
     Folder,
     File,
 }
@@ -121,6 +122,10 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line((12.0, 19.0), (12.0, 5.0));
             line((6.0, 11.0), (12.0, 5.0));
             line((18.0, 11.0), (12.0, 5.0));
+        }
+        Icon::Search => {
+            painter.circle_stroke(p(10.0, 10.0), 6.0 * k, stroke);
+            line((14.5, 14.5), (21.0, 21.0));
         }
         Icon::Folder => {
             // Корпус

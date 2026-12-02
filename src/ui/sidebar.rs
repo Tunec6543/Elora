@@ -59,6 +59,7 @@ pub fn show(
             let sections = [
                 (Icon::Home, "Home", "Главная", Page::Home),
                 (Icon::Drives, "Drives", "Диски", Page::Drives),
+                (Icon::Search, "Search", "Поиск", Page::Search),
             ];
             for (icon, english, russian, page) in sections {
                 let label = i18n::text(language, english, russian);

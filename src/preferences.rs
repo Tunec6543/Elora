@@ -3,10 +3,12 @@ use std::path::PathBuf;
 
 use crate::i18n::Language;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Preferences {
     pub language: Language,
     pub show_hidden: bool,
+    pub search_all_drives: bool,
+    pub search_drives: Vec<PathBuf>,
 }
 
 impl Preferences {
@@ -28,7 +30,7 @@ impl Preferences {
         Ok((preferences, warning))
     }
 
-    pub fn save(self) -> io::Result<()> {
+    pub fn save(&self) -> io::Result<()> {
         let path = preferences_path()
             .ok_or_else(|| io::Error::other("Configuration directory is unavailable"))?;
         let parent = path
@@ -36,14 +38,30 @@ impl Preferences {
             .ok_or_else(|| io::Error::other("Configuration path has no parent"))?;
         std::fs::create_dir_all(parent)?;
 
+        std::fs::write(path, self.serialize())
+    }
+
+    fn serialize(&self) -> String {
         let language = match self.language {
             Language::English => "en",
             Language::Russian => "ru",
         };
-        std::fs::write(
-            path,
-            format!("language={language}\nshow_hidden={}\n", self.show_hidden),
-        )
+        let mut contents = format!(
+            "language={language}\nshow_hidden={}\nsearch_all_drives={}\n",
+            self.show_hidden, self.search_all_drives
+        );
+        let mut search_drives: Vec<String> = self
+            .search_drives
+            .iter()
+            .map(|drive| drive.display().to_string())
+            .collect();
+        search_drives.sort();
+        for drive in search_drives {
+            contents.push_str("search_drive=");
+            contents.push_str(&drive);
+            contents.push('\n');
+        }
+        contents
     }
 
     fn parse_recovering(contents: &str) -> (Self, bool) {
@@ -71,6 +89,21 @@ impl Preferences {
                         recovered = true;
                     }
                 },
+                "search_all_drives" => match value.trim() {
+                    "true" => preferences.search_all_drives = true,
+                    "false" => preferences.search_all_drives = false,
+                    _ => {
+                        preferences.search_all_drives = false;
+                        recovered = true;
+                    }
+                },
+                "search_drive" => {
+                    if !value.is_empty() {
+                        preferences.search_drives.push(PathBuf::from(value));
+                    } else {
+                        recovered = true;
+                    }
+                }
                 _ => recovered = true,
             }
         }
@@ -102,5 +135,35 @@ mod tests {
         assert_eq!(preferences.language, Language::Russian);
         assert!(!preferences.show_hidden);
         assert!(recovered);
+    }
+
+    #[test]
+    fn reads_saved_search_drive_selection_and_keeps_old_settings_compatible() {
+        let (preferences, recovered) = Preferences::parse_recovering(
+            "language=en\nshow_hidden=false\nsearch_all_drives=false\nsearch_drive=D:/\nsearch_drive=E:/",
+        );
+        assert_eq!(
+            preferences.search_drives,
+            vec![PathBuf::from("D:/"), PathBuf::from("E:/")]
+        );
+        assert!(!preferences.search_all_drives);
+        assert!(!recovered);
+
+        let (old_settings, recovered) = Preferences::parse_recovering("language=ru\n");
+        assert!(old_settings.search_drives.is_empty());
+        assert!(!old_settings.search_all_drives);
+        assert!(!recovered);
+    }
+
+    #[test]
+    fn serializes_and_restores_drive_selection_and_all_drives_mode() {
+        let preferences = Preferences {
+            search_all_drives: true,
+            search_drives: vec![PathBuf::from("D:/"), PathBuf::from("E:/")],
+            ..Preferences::default()
+        };
+        let (restored, recovered) = Preferences::parse_recovering(&preferences.serialize());
+        assert_eq!(restored, preferences);
+        assert!(!recovered);
     }
 }

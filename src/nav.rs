@@ -8,6 +8,7 @@ use crate::ui::icons::Icon;
 pub enum Page {
     Home,
     Drives,
+    Search,
     Settings,
     Folder,
 }
@@ -17,6 +18,7 @@ impl Page {
         let (english, russian) = match self {
             Page::Home => ("Home", "Главная"),
             Page::Drives => ("Drives", "Диски"),
+            Page::Search => ("Search", "Поиск"),
             Page::Settings => ("Settings", "Настройки"),
             Page::Folder => ("Folder", "Папка"),
         };
