@@ -1,0 +1,1476 @@
+//! Scan of a root into the index, incremental from the second run on.
+//!
+//! Design:
+//! - A pool of worker threads lists directories with `std::fs::read_dir`.
+//!   On Windows the listing already carries size and timestamps, so no extra
+//!   `stat` call per file is needed.
+//! - Each worker sends one `Listing` per directory over a bounded channel
+//!   (backpressure keeps memory flat) and only then queues the subdirectories,
+//!   so a parent's listing always reaches the writer before its children's.
+//! - Exactly one thread (the caller's, which owns the [`Index`]) writes to SQLite.
+//! - The whole scan is one transaction. Readers keep seeing the previous index
+//!   until commit, and a cancelled or failed scan leaves the previous index intact.
+//!
+//! Incremental rescan:
+//! - The walk is always complete, but the writer diffs every directory listing
+//!   against the stored children and writes only differences. Unchanged rows are
+//!   not touched, so `entries.last_seen_scan` means "the last scan that inserted
+//!   or modified this row", not "last scan that saw it".
+//! - The first scan of a root is the baseline and records no `changes`.
+//! - A new or removed directory is one `changes` row (with the subtree size),
+//!   not one row per file inside it.
+//! - A directory that cannot be read keeps its stored rows (it is not "removed").
+//! - Directory totals are recomputed from the listings and written only when they changed.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{OptionalExtension, Statement};
+
+use crate::category::FileCategory;
+use crate::index::{Index, from_sql_integer, to_sql_integer, unix_now};
+use crate::progress::{CancelToken, ProgressSink};
+use crate::{Error, Result};
+
+/// Directory listings buffered between the workers and the SQLite writer.
+const CHANNEL_CAPACITY: usize = 256;
+/// How often idle workers re-check for cancellation.
+const IDLE_POLL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Debug)]
+pub struct ScanOptions {
+    /// Worker threads for directory reading. `0` = number of CPUs.
+    pub threads: usize,
+    /// Report progress every this many processed entries (minimum 1).
+    pub progress_interval: u64,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            threads: 0,
+            progress_interval: 2048,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub files: u64,
+    pub dirs: u64,
+    pub bytes: u64,
+    /// Unreadable directories plus entries that could not be read.
+    pub skipped: u64,
+}
+
+/// Number of recorded `changes` rows by kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChangeCounts {
+    pub added: u64,
+    pub removed: u64,
+    pub modified: u64,
+}
+
+/// Maximum number of skipped paths kept in a summary (for diagnostics).
+pub const MAX_SKIPPED_PATHS: usize = 50;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanSummary {
+    pub scan_id: i64,
+    pub root_id: i64,
+    /// `true` when this was the first scan of the root (baseline, no changes recorded).
+    pub first_scan: bool,
+    /// Files in the index after the scan. Unreadable directories keep their stored files.
+    pub files: u64,
+    /// Directories, including the root itself.
+    pub dirs: u64,
+    pub total_bytes: u64,
+    pub skipped_dirs: u64,
+    pub skipped_files: u64,
+    /// Up to [`MAX_SKIPPED_PATHS`] directories that could not be read, with the OS error.
+    pub skipped_paths: Vec<(PathBuf, String)>,
+    pub changes: ChangeCounts,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FileMeta {
+    size: u64,
+    modified: Option<i64>,
+}
+
+enum ChildKind {
+    File(Option<FileMeta>),
+    Dir { token: u64 },
+}
+
+struct Child {
+    name: OsString,
+    kind: ChildKind,
+}
+
+/// The contents of one directory, as read by a worker.
+struct Listing {
+    /// Identifies the directory; the writer maps it to a row.
+    token: u64,
+    path: PathBuf,
+    children: Vec<Child>,
+    /// Set when the directory could not be listed: the OS error text.
+    read_error: Option<String>,
+    entry_errors: u64,
+}
+
+struct Queue {
+    dirs: Vec<(u64, PathBuf)>,
+    /// Directories queued or currently being read.
+    pending: usize,
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    wake: Condvar,
+    abort: AtomicBool,
+    next_token: AtomicU64,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ChangeKind {
+    Added,
+    Removed,
+    Modified,
+}
+
+impl ChangeKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Removed => "removed",
+            Self::Modified => "modified",
+        }
+    }
+}
+
+/// A stored child row, as loaded for the diff.
+struct Existing {
+    id: i64,
+    is_dir: bool,
+    size: u64,
+    modified: Option<i64>,
+    /// Directories: stored recursive totals (bytes, files).
+    subtree: Option<(u64, u64)>,
+}
+
+/// Running totals of one directory, resolved to subtree totals at the end.
+struct DirAccumulator {
+    id: i64,
+    parent: Option<usize>,
+    bytes: u64,
+    files: u64,
+    /// Stored totals before this scan (None for new directories).
+    old_totals: Option<(u64, u64)>,
+    /// This directory is new in this scan (or the whole scan is a baseline):
+    /// nothing to diff against and no per-child changes to record.
+    is_new: bool,
+    /// The `changes` row of a new top-most directory; its size is filled in at the end.
+    change_id: Option<i64>,
+}
+
+/// The single SQLite writer: turns listings into row updates.
+struct Writer<'a> {
+    select_children: Statement<'a>,
+    insert: Statement<'a>,
+    update_file: Statement<'a>,
+    delete_entry: Statement<'a>,
+    insert_change: Statement<'a>,
+    connection: &'a rusqlite::Connection,
+    dirs: Vec<DirAccumulator>,
+    /// Directory token -> index in `dirs`, until that directory's listing arrives.
+    awaiting_listing: HashMap<u64, usize>,
+    summary: ScanSummary,
+    baseline: bool,
+    processed: u64,
+    interval: u64,
+}
+
+impl Writer<'_> {
+    /// Ends the writing phase, releasing the prepared statements.
+    fn finish(self) -> (Vec<DirAccumulator>, ScanSummary) {
+        (self.dirs, self.summary)
+    }
+
+    fn load_children(&mut self, dir_id: i64) -> Result<HashMap<String, Existing>> {
+        let rows = self.select_children.query_map([dir_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+            ))
+        })?;
+        let mut children = HashMap::new();
+        for row in rows {
+            let (name, id, is_dir, size, modified, subtree_bytes, subtree_files) = row?;
+            let subtree = match (subtree_bytes, subtree_files) {
+                (Some(bytes), Some(files)) => Some((from_sql_integer(bytes)?, from_sql_integer(files)?)),
+                _ => None,
+            };
+            children.insert(
+                name,
+                Existing {
+                    id,
+                    is_dir,
+                    size: from_sql_integer(size)?,
+                    modified,
+                    subtree,
+                },
+            );
+        }
+        Ok(children)
+    }
+
+    fn record_change(
+        &mut self,
+        kind: ChangeKind,
+        path: &Path,
+        is_dir: bool,
+        old_size: Option<u64>,
+        new_size: Option<u64>,
+    ) -> Result<i64> {
+        let to_sql = |value: Option<u64>| value.map(to_sql_integer).transpose();
+        self.insert_change.execute(rusqlite::params![
+            self.summary.scan_id,
+            kind.as_str(),
+            path.to_string_lossy(),
+            is_dir,
+            to_sql(old_size)?,
+            to_sql(new_size)?
+        ])?;
+        match kind {
+            ChangeKind::Added => self.summary.changes.added += 1,
+            ChangeKind::Removed => self.summary.changes.removed += 1,
+            ChangeKind::Modified => self.summary.changes.modified += 1,
+        }
+        Ok(self.connection.last_insert_rowid())
+    }
+
+    /// Deletes a stored row (a directory takes its descendants with it) and records it.
+    fn remove_existing(&mut self, path: &Path, old: &Existing) -> Result<()> {
+        let old_size = if old.is_dir {
+            old.subtree.map(|(bytes, _)| bytes)
+        } else {
+            Some(old.size)
+        };
+        self.record_change(ChangeKind::Removed, path, old.is_dir, old_size, None)?;
+        self.delete_entry.execute([old.id])?;
+        Ok(())
+    }
+
+    fn add_file_totals(&mut self, dir_index: usize, size: u64) {
+        let dir = &mut self.dirs[dir_index];
+        dir.bytes = dir.bytes.saturating_add(size);
+        dir.files += 1;
+        self.summary.files += 1;
+        self.summary.total_bytes = self.summary.total_bytes.saturating_add(size);
+    }
+
+    fn apply(
+        &mut self,
+        listing: Listing,
+        progress: &dyn ProgressSink<ScanProgress>,
+        cancel: &CancelToken,
+    ) -> Result<()> {
+        cancel.check()?;
+        let Some(dir_index) = self.awaiting_listing.remove(&listing.token) else {
+            // The directory itself was not stored (name collision): skip its subtree.
+            self.summary.skipped_dirs += 1;
+            return Ok(());
+        };
+        self.summary.skipped_files += listing.entry_errors;
+
+        if let Some(reason) = listing.read_error {
+            // Keep the stored subtree as it is: unreadable is not removed.
+            self.summary.skipped_dirs += 1;
+            if self.summary.skipped_paths.len() < MAX_SKIPPED_PATHS {
+                self.summary.skipped_paths.push((listing.path, reason));
+            }
+            if let Some((bytes, files)) = self.dirs[dir_index].old_totals {
+                let dir = &mut self.dirs[dir_index];
+                dir.bytes = bytes;
+                dir.files = files;
+                self.summary.files += files;
+                self.summary.total_bytes = self.summary.total_bytes.saturating_add(bytes);
+            }
+            return Ok(());
+        }
+
+        let dir_id = self.dirs[dir_index].id;
+        let dir_is_new = self.dirs[dir_index].is_new;
+        let record = !self.baseline && !dir_is_new;
+        let mut existing = if dir_is_new {
+            HashMap::new()
+        } else {
+            self.load_children(dir_id)?
+        };
+        let (root_id, scan_id) = (self.summary.root_id, self.summary.scan_id);
+
+        for child in listing.children {
+            let name = child.name.to_string_lossy().into_owned();
+            let path = listing.path.join(&child.name);
+            let found = existing.remove(&name);
+
+            match child.kind {
+                ChildKind::Dir { token } => {
+                    if let Some(old) = found.as_ref().filter(|old| old.is_dir) {
+                        // Known directory: keep its row; totals are compared at the end.
+                        self.dirs.push(DirAccumulator {
+                            id: old.id,
+                            parent: Some(dir_index),
+                            bytes: 0,
+                            files: 0,
+                            old_totals: old.subtree,
+                            is_new: false,
+                            change_id: None,
+                        });
+                        self.awaiting_listing.insert(token, self.dirs.len() - 1);
+                        self.summary.dirs += 1;
+                    } else {
+                        if let Some(old) = &found {
+                            self.remove_existing(&path, old)?; // a file became a directory
+                        }
+                        let inserted = self.insert.execute(rusqlite::params![
+                            root_id,
+                            dir_id,
+                            name,
+                            true,
+                            0_i64,
+                            Option::<i64>::None,
+                            Option::<String>::None,
+                            Option::<&str>::None,
+                            scan_id
+                        ])?;
+                        if inserted == 0 {
+                            continue; // counted when its listing arrives without a token
+                        }
+                        let id = self.connection.last_insert_rowid();
+                        let change_id = if record {
+                            Some(self.record_change(ChangeKind::Added, &path, true, None, None)?)
+                        } else {
+                            None
+                        };
+                        self.dirs.push(DirAccumulator {
+                            id,
+                            parent: Some(dir_index),
+                            bytes: 0,
+                            files: 0,
+                            old_totals: None,
+                            is_new: true,
+                            change_id,
+                        });
+                        self.awaiting_listing.insert(token, self.dirs.len() - 1);
+                        self.summary.dirs += 1;
+                    }
+                }
+                ChildKind::File(None) => {
+                    self.summary.skipped_files += 1;
+                    match found {
+                        // Could not be read now: keep the stored row and its size.
+                        Some(old) if !old.is_dir => self.add_file_totals(dir_index, old.size),
+                        Some(old) => self.remove_existing(&path, &old)?,
+                        None => {}
+                    }
+                    continue;
+                }
+                ChildKind::File(Some(meta)) => {
+                    match found {
+                        Some(old) if !old.is_dir => {
+                            if old.size != meta.size || old.modified != meta.modified {
+                                self.update_file.execute(rusqlite::params![
+                                    to_sql_integer(meta.size)?,
+                                    meta.modified,
+                                    scan_id,
+                                    old.id
+                                ])?;
+                                if record {
+                                    self.record_change(
+                                        ChangeKind::Modified,
+                                        &path,
+                                        false,
+                                        Some(old.size),
+                                        Some(meta.size),
+                                    )?;
+                                }
+                            }
+                        }
+                        other => {
+                            if let Some(old) = &other {
+                                self.remove_existing(&path, old)?; // a directory became a file
+                            }
+                            let extension = Path::new(&name)
+                                .extension()
+                                .and_then(|extension| extension.to_str())
+                                .map(str::to_lowercase)
+                                .filter(|extension| !extension.is_empty());
+                            let category = FileCategory::from_extension(
+                                extension.as_deref().unwrap_or_default(),
+                            )
+                            .storage_key();
+                            let inserted = self.insert.execute(rusqlite::params![
+                                root_id,
+                                dir_id,
+                                name,
+                                false,
+                                to_sql_integer(meta.size)?,
+                                meta.modified,
+                                extension,
+                                category,
+                                scan_id
+                            ])?;
+                            if inserted == 0 {
+                                self.summary.skipped_files += 1;
+                                continue;
+                            }
+                            if record {
+                                self.record_change(
+                                    ChangeKind::Added,
+                                    &path,
+                                    false,
+                                    None,
+                                    Some(meta.size),
+                                )?;
+                            }
+                        }
+                    }
+                    self.add_file_totals(dir_index, meta.size);
+                }
+            }
+
+            self.processed += 1;
+            if self.processed % self.interval == 0 {
+                cancel.check()?;
+                progress.report(snapshot(&self.summary));
+            }
+        }
+
+        // Stored children that are no longer listed were removed.
+        for (name, old) in existing {
+            self.remove_existing(&listing.path.join(name), &old)?;
+        }
+        Ok(())
+    }
+}
+
+impl Index {
+    /// Scans `root` and brings its rows up to date.
+    ///
+    /// The first scan of a root is the baseline; later scans update rows in place
+    /// and record `changes`. Call this on the thread that owns the index; it
+    /// blocks until done. On cancellation or failure the previous index of this
+    /// root (and its change history) is unchanged.
+    pub fn scan(
+        &mut self,
+        root: &Path,
+        options: &ScanOptions,
+        progress: &dyn ProgressSink<ScanProgress>,
+        cancel: &CancelToken,
+    ) -> Result<ScanSummary> {
+        cancel.check()?;
+        let metadata = std::fs::symlink_metadata(root).map_err(|error| Error::io(root, error))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(Error::io(
+                root,
+                io::Error::new(io::ErrorKind::InvalidInput, "scan root must be a directory"),
+            ));
+        }
+
+        let (root_id, scan_id) = self.begin_scan(root)?;
+        match self.run_scan(root, root_id, scan_id, options, progress, cancel) {
+            Ok(summary) => Ok(summary),
+            Err(error) => {
+                let status = if matches!(error, Error::Cancelled) {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                // Best effort: the original error is what the caller needs.
+                let _ = self.connection().execute(
+                    "UPDATE scans SET status = ?1, finished_at = ?2 WHERE id = ?3",
+                    rusqlite::params![status, unix_now(), scan_id],
+                );
+                Err(error)
+            }
+        }
+    }
+
+    fn begin_scan(&mut self, root: &Path) -> Result<(i64, i64)> {
+        let path = root.to_string_lossy().into_owned();
+        let transaction = self.connection_mut().transaction()?;
+        // A previous process may have died mid-scan.
+        transaction.execute(
+            "UPDATE scans SET status = 'failed', finished_at = ?1 WHERE status = 'running'",
+            [unix_now()],
+        )?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO roots (path, added_at) VALUES (?1, ?2)",
+            rusqlite::params![path, unix_now()],
+        )?;
+        let root_id: i64 =
+            transaction.query_row("SELECT id FROM roots WHERE path = ?1", [&path], |row| row.get(0))?;
+        transaction.execute(
+            "INSERT INTO scans (root_id, started_at) VALUES (?1, ?2)",
+            rusqlite::params![root_id, unix_now()],
+        )?;
+        let scan_id = transaction.last_insert_rowid();
+        transaction.commit()?;
+        Ok((root_id, scan_id))
+    }
+
+    fn run_scan(
+        &mut self,
+        root: &Path,
+        root_id: i64,
+        scan_id: i64,
+        options: &ScanOptions,
+        progress: &dyn ProgressSink<ScanProgress>,
+        cancel: &CancelToken,
+    ) -> Result<ScanSummary> {
+        let threads = if options.threads == 0 {
+            std::thread::available_parallelism().map_or(1, |count| count.get())
+        } else {
+            options.threads
+        };
+
+        // Dropping the transaction on any early return rolls everything back.
+        let transaction = self.connection_mut().transaction()?;
+
+        let existing_root: Option<(i64, Option<i64>, Option<i64>)> = transaction
+            .query_row(
+                "SELECT id, subtree_bytes, subtree_files FROM entries
+                 WHERE root_id = ?1 AND parent_id IS NULL",
+                [root_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let baseline = existing_root.is_none();
+        let (root_row, root_old_totals) = match existing_root {
+            Some((id, Some(bytes), Some(files))) => {
+                (id, Some((from_sql_integer(bytes)?, from_sql_integer(files)?)))
+            }
+            Some((id, _, _)) => (id, None),
+            None => {
+                transaction.execute(
+                    "INSERT INTO entries (root_id, parent_id, name, is_dir, last_seen_scan)
+                     VALUES (?1, NULL, ?2, 1, ?3)",
+                    rusqlite::params![root_id, root.to_string_lossy(), scan_id],
+                )?;
+                (transaction.last_insert_rowid(), None)
+            }
+        };
+
+        let mut writer = Writer {
+            select_children: transaction.prepare(
+                "SELECT name, id, is_dir, size, modified, subtree_bytes, subtree_files
+                 FROM entries WHERE parent_id = ?1",
+            )?,
+            insert: transaction.prepare(
+                "INSERT OR IGNORE INTO entries
+                    (root_id, parent_id, name, is_dir, size, modified, extension, category, last_seen_scan)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?,
+            update_file: transaction.prepare(
+                "UPDATE entries SET size = ?1, modified = ?2, last_seen_scan = ?3 WHERE id = ?4",
+            )?,
+            delete_entry: transaction.prepare("DELETE FROM entries WHERE id = ?1")?,
+            insert_change: transaction.prepare(
+                "INSERT INTO changes (scan_id, kind, path, is_dir, old_size, new_size)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?,
+            connection: &transaction,
+            dirs: vec![DirAccumulator {
+                id: root_row,
+                parent: None,
+                bytes: 0,
+                files: 0,
+                old_totals: root_old_totals,
+                is_new: baseline,
+                change_id: None,
+            }],
+            awaiting_listing: HashMap::from([(0, 0)]),
+            summary: ScanSummary {
+                scan_id,
+                root_id,
+                first_scan: baseline,
+                files: 0,
+                dirs: 1,
+                total_bytes: 0,
+                skipped_dirs: 0,
+                skipped_files: 0,
+                skipped_paths: Vec::new(),
+                changes: ChangeCounts::default(),
+            },
+            baseline,
+            processed: 0,
+            interval: options.progress_interval.max(1),
+        };
+
+        let shared = Shared {
+            queue: Mutex::new(Queue {
+                dirs: vec![(0, root.to_path_buf())],
+                pending: 1,
+            }),
+            wake: Condvar::new(),
+            abort: AtomicBool::new(false),
+            next_token: AtomicU64::new(1),
+        };
+        let (sender, receiver) = mpsc::sync_channel::<Listing>(CHANNEL_CAPACITY);
+
+        let outcome: Result<()> = std::thread::scope(|scope| {
+            for _ in 0..threads.max(1) {
+                let sender = sender.clone();
+                let shared = &shared;
+                scope.spawn(move || worker(shared, &sender, cancel));
+            }
+            drop(sender);
+
+            let mut result = Ok(());
+            // Leaving the loop early drops `receiver`, which unblocks any
+            // worker waiting to send.
+            for listing in receiver {
+                if let Err(error) = writer.apply(listing, progress, cancel) {
+                    result = Err(error);
+                    break;
+                }
+            }
+            shared.abort.store(true, Ordering::Relaxed);
+            shared.wake.notify_all();
+            result
+        });
+        outcome?;
+        cancel.check()?;
+
+        let (mut dirs, summary) = writer.finish();
+
+        // Parents precede children in `dirs`, so one reverse pass rolls totals up.
+        for index in (0..dirs.len()).rev() {
+            if let Some(parent) = dirs[index].parent {
+                let (bytes, files) = (dirs[index].bytes, dirs[index].files);
+                dirs[parent].bytes = dirs[parent].bytes.saturating_add(bytes);
+                dirs[parent].files += files;
+            }
+        }
+        {
+            let mut update = transaction
+                .prepare("UPDATE entries SET subtree_bytes = ?1, subtree_files = ?2 WHERE id = ?3")?;
+            let mut update_change = transaction.prepare("UPDATE changes SET new_size = ?1 WHERE id = ?2")?;
+            for (index, dir) in dirs.iter().enumerate() {
+                if index % 1024 == 0 {
+                    cancel.check()?;
+                }
+                if dir.old_totals != Some((dir.bytes, dir.files)) {
+                    update.execute(rusqlite::params![
+                        to_sql_integer(dir.bytes)?,
+                        to_sql_integer(dir.files)?,
+                        dir.id
+                    ])?;
+                }
+                if let Some(change_id) = dir.change_id {
+                    update_change.execute(rusqlite::params![to_sql_integer(dir.bytes)?, change_id])?;
+                }
+            }
+        }
+
+        transaction.execute(
+            "UPDATE scans SET status = 'completed', finished_at = ?1,
+                 file_count = ?2, total_bytes = ?3, skipped_dirs = ?4 WHERE id = ?5",
+            rusqlite::params![
+                unix_now(),
+                to_sql_integer(summary.files)?,
+                to_sql_integer(summary.total_bytes)?,
+                to_sql_integer(summary.skipped_dirs)?,
+                scan_id
+            ],
+        )?;
+        transaction.commit()?;
+        progress.report(snapshot(&summary));
+        Ok(summary)
+    }
+}
+
+fn snapshot(summary: &ScanSummary) -> ScanProgress {
+    ScanProgress {
+        files: summary.files,
+        dirs: summary.dirs,
+        bytes: summary.total_bytes,
+        skipped: summary.skipped_dirs + summary.skipped_files,
+    }
+}
+
+fn worker(shared: &Shared, sender: &SyncSender<Listing>, cancel: &CancelToken) {
+    loop {
+        let (token, path) = {
+            let mut queue = lock(&shared.queue);
+            loop {
+                if shared.abort.load(Ordering::Relaxed) || cancel.is_cancelled() {
+                    return;
+                }
+                if let Some(job) = queue.dirs.pop() {
+                    break job;
+                }
+                if queue.pending == 0 {
+                    return;
+                }
+                queue = shared
+                    .wake
+                    .wait_timeout(queue, IDLE_POLL)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        };
+
+        let (listing, subdirectories) = read_directory(token, path, shared);
+        // Send first: the parent's listing must precede its children's.
+        if sender.send(listing).is_err() {
+            return;
+        }
+
+        let mut queue = lock(&shared.queue);
+        queue.pending += subdirectories.len();
+        queue.dirs.extend(subdirectories);
+        queue.pending -= 1;
+        drop(queue);
+        shared.wake.notify_all();
+    }
+}
+
+fn read_directory(token: u64, path: PathBuf, shared: &Shared) -> (Listing, Vec<(u64, PathBuf)>) {
+    let mut subdirectories = Vec::new();
+    let entries = match std::fs::read_dir(&path) {
+        Ok(entries) => entries,
+        Err(error) => {
+            let listing = Listing {
+                token,
+                path,
+                children: Vec::new(),
+                read_error: Some(error.to_string()),
+                entry_errors: 0,
+            };
+            return (listing, subdirectories);
+        }
+    };
+
+    let mut children = Vec::new();
+    let mut entry_errors = 0;
+    for item in entries {
+        let Ok(entry) = item else {
+            entry_errors += 1;
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            entry_errors += 1;
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if is_directory_reparse_point(&entry) {
+                continue;
+            }
+            let child_token = shared.next_token.fetch_add(1, Ordering::Relaxed);
+            subdirectories.push((child_token, entry.path()));
+            children.push(Child {
+                name: entry.file_name(),
+                kind: ChildKind::Dir { token: child_token },
+            });
+        } else if file_type.is_file() {
+            // On Windows this uses data from the directory listing (no extra syscall).
+            let meta = entry.metadata().ok().map(|metadata| FileMeta {
+                size: metadata.len(),
+                modified: metadata.modified().ok().map(unix_seconds),
+            });
+            children.push(Child {
+                name: entry.file_name(),
+                kind: ChildKind::File(meta),
+            });
+        }
+    }
+    let listing = Listing {
+        token,
+        path,
+        children,
+        read_error: None,
+        entry_errors,
+    };
+    (listing, subdirectories)
+}
+
+#[cfg(windows)]
+fn is_directory_reparse_point(entry: &std::fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    entry
+        .metadata()
+        .is_ok_and(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+#[cfg(not(windows))]
+fn is_directory_reparse_point(_entry: &std::fs::DirEntry) -> bool {
+    false
+}
+
+fn unix_seconds(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+        Err(before) => -i64::try_from(before.duration().as_secs()).unwrap_or(i64::MAX),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::progress::NoProgress;
+    use std::sync::Mutex;
+
+    struct TempTree(PathBuf);
+
+    impl TempTree {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "elora-scan-{label}-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn write(&self, relative: &str, size: usize) {
+            let path = self.0.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0_u8; size]).unwrap();
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scan(index: &mut Index, root: &Path) -> Result<ScanSummary> {
+        index.scan(root, &ScanOptions::default(), &NoProgress, &CancelToken::new())
+    }
+
+    fn count(index: &Index, sql: &str) -> i64 {
+        index.connection().query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn sample_tree() -> TempTree {
+        let tree = TempTree::new("sample");
+        tree.write("photo.PNG", 20);
+        tree.write("projects/app.rs", 10);
+        tree.write("projects/notes.txt", 5);
+        tree.write("projects/deep/summary.TXT", 2);
+        tree.write(".hidden", 3);
+        std::fs::create_dir_all(tree.0.join("empty")).unwrap();
+        tree
+    }
+
+    #[test]
+    fn scans_files_sizes_categories_and_subtree_totals() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        let summary = scan(&mut index, &tree.0).unwrap();
+
+        assert_eq!(summary.files, 5);
+        assert_eq!(summary.dirs, 4); // root, projects, deep, empty
+        assert_eq!(summary.total_bytes, 40);
+        assert_eq!(summary.skipped_dirs + summary.skipped_files, 0);
+
+        let root_total: (i64, i64) = index
+            .connection()
+            .query_row(
+                "SELECT subtree_bytes, subtree_files FROM entries WHERE root_id = ?1 AND parent_id IS NULL",
+                [summary.root_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(root_total, (40, 5));
+
+        let projects: (i64, i64) = index
+            .connection()
+            .query_row(
+                "SELECT subtree_bytes, subtree_files FROM entries WHERE name = 'projects'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(projects, (17, 3)); // app.rs + notes.txt + deep/summary.TXT
+
+        let empty: (i64, i64) = index
+            .connection()
+            .query_row(
+                "SELECT subtree_bytes, subtree_files FROM entries WHERE name = 'empty'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(empty, (0, 0));
+
+        let (extension, category): (String, String) = index
+            .connection()
+            .query_row(
+                "SELECT extension, category FROM entries WHERE name = 'photo.PNG'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((extension.as_str(), category.as_str()), ("png", "image"));
+        assert_eq!(
+            count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'summary.TXT' AND extension = 'txt'"),
+            1
+        );
+    }
+
+    #[test]
+    fn includes_hidden_files_and_records_the_scan() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        let summary = scan(&mut index, &tree.0).unwrap();
+
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name = '.hidden'"), 1);
+
+        let (status, files, bytes): (String, i64, i64) = index
+            .connection()
+            .query_row(
+                "SELECT status, file_count, total_bytes FROM scans WHERE id = ?1",
+                [summary.scan_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((status.as_str(), files, bytes), ("completed", 5, 40));
+    }
+
+    #[test]
+    fn rebuilds_paths_and_lists_the_largest_files() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        let summary = scan(&mut index, &tree.0).unwrap();
+
+        let largest = index.largest_files(summary.root_id, 2).unwrap();
+        assert_eq!(largest.len(), 2);
+        assert_eq!(largest[0].path, tree.0.join("photo.PNG"));
+        assert_eq!(largest[0].bytes, 20);
+        assert_eq!(largest[1].path, tree.0.join("projects").join("app.rs"));
+        assert_eq!(largest[1].bytes, 10);
+    }
+
+    #[test]
+    fn rescanning_replaces_old_rows_instead_of_duplicating_them() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        let first = scan(&mut index, &tree.0).unwrap();
+
+        std::fs::remove_file(tree.0.join("photo.PNG")).unwrap();
+        tree.write("new.bin", 7);
+        let second = scan(&mut index, &tree.0).unwrap();
+
+        assert_eq!(first.root_id, second.root_id);
+        assert_ne!(first.scan_id, second.scan_id);
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM roots"), 1);
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'photo.PNG'"), 0);
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'new.bin'"), 1);
+        assert_eq!(second.total_bytes, 40 - 20 + 7);
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE parent_id IS NULL"), 1);
+    }
+
+    #[test]
+    fn cancelling_before_the_scan_changes_nothing() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let result = index.scan(&tree.0, &ScanOptions::default(), &NoProgress, &cancel);
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries"), 0);
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM scans"), 0);
+    }
+
+    #[test]
+    fn cancelling_midway_keeps_the_previous_index_and_marks_the_scan() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        let before = scan(&mut index, &tree.0).unwrap();
+
+        for number in 0..50 {
+            tree.write(&format!("bulk/file{number}.dat"), 1);
+        }
+        let cancel = CancelToken::new();
+        let trigger = cancel.clone();
+        let sink = move |_: ScanProgress| trigger.cancel();
+        let options = ScanOptions {
+            threads: 1,
+            progress_interval: 1,
+        };
+        let result = index.scan(&tree.0, &options, &sink, &cancel);
+        assert!(matches!(result, Err(Error::Cancelled)));
+
+        // The old index is intact: still 5 files, none of the bulk files.
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE is_dir = 0"), 5);
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name LIKE 'file%'"), 0);
+        let old_status: String = index
+            .connection()
+            .query_row("SELECT status FROM scans WHERE id = ?1", [before.scan_id], |row| row.get(0))
+            .unwrap();
+        assert_eq!(old_status, "completed");
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM scans WHERE status = 'cancelled'"), 1);
+    }
+
+    #[test]
+    fn reports_progress_ending_with_the_final_totals() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        let reports = Mutex::new(Vec::new());
+        let sink = |progress: ScanProgress| reports.lock().unwrap().push(progress);
+        let options = ScanOptions {
+            threads: 2,
+            progress_interval: 1,
+        };
+        let summary = index.scan(&tree.0, &options, &sink, &CancelToken::new()).unwrap();
+
+        let reports = reports.lock().unwrap();
+        assert!(reports.len() > 1);
+        let last = reports.last().unwrap();
+        assert_eq!(last.files, summary.files);
+        assert_eq!(last.dirs, summary.dirs);
+        assert_eq!(last.bytes, summary.total_bytes);
+        assert!(reports.windows(2).all(|pair| pair[0].files <= pair[1].files));
+    }
+
+    #[test]
+    fn serial_and_parallel_scans_agree() {
+        let tree = sample_tree();
+        for number in 0..40 {
+            tree.write(&format!("many/sub{}/f{number}.log", number % 7), number + 1);
+        }
+        let mut serial = Index::open_in_memory().unwrap();
+        let mut parallel = Index::open_in_memory().unwrap();
+        let one = ScanOptions { threads: 1, ..ScanOptions::default() };
+        let many = ScanOptions { threads: 4, ..ScanOptions::default() };
+        let a = serial.scan(&tree.0, &one, &NoProgress, &CancelToken::new()).unwrap();
+        let b = parallel.scan(&tree.0, &many, &NoProgress, &CancelToken::new()).unwrap();
+        assert_eq!((a.files, a.dirs, a.total_bytes), (b.files, b.dirs, b.total_bytes));
+    }
+
+    #[test]
+    fn rejects_missing_roots_and_file_roots() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        assert!(scan(&mut index, &tree.0.join("missing")).is_err());
+        assert!(scan(&mut index, &tree.0.join("photo.PNG")).is_err());
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM scans"), 0);
+    }
+
+    #[test]
+    fn stale_running_scans_are_marked_failed_on_the_next_scan() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        index
+            .connection()
+            .execute("INSERT INTO roots (path, added_at) VALUES ('X:\\', 0)", [])
+            .unwrap();
+        index
+            .connection()
+            .execute("INSERT INTO scans (root_id, started_at) VALUES (1, 0)", [])
+            .unwrap();
+        scan(&mut index, &tree.0).unwrap();
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM scans WHERE status = 'running'"), 0);
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM scans WHERE status = 'failed'"), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolic_links_are_neither_followed_nor_counted() {
+        let tree = sample_tree();
+        std::os::unix::fs::symlink(tree.0.join("projects"), tree.0.join("link_to_dir")).unwrap();
+        std::os::unix::fs::symlink(tree.0.join("photo.PNG"), tree.0.join("link_to_file")).unwrap();
+        let mut index = Index::open_in_memory().unwrap();
+        let summary = scan(&mut index, &tree.0).unwrap();
+        assert_eq!(summary.files, 5);
+        assert_eq!(summary.total_bytes, 40);
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name LIKE 'link_to%'"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directories_are_counted_and_reported_with_their_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = sample_tree();
+        let locked = tree.0.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("secret.txt"), b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let enforced = std::fs::read_dir(&locked).is_err();
+
+        let mut index = Index::open_in_memory().unwrap();
+        let result = scan(&mut index, &tree.0);
+        // Restore permissions so the temp directory can be removed.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let summary = result.unwrap();
+
+        if !enforced {
+            return; // running as root: permissions are not enforced here
+        }
+        assert_eq!(summary.skipped_dirs, 1);
+        assert_eq!(summary.skipped_paths.len(), 1);
+        assert_eq!(summary.skipped_paths[0].0, locked);
+        assert_eq!(summary.files, 5);
+    }
+
+    #[test]
+    fn deep_and_wide_trees_are_scanned_completely_on_every_thread_count() {
+        let tree = TempTree::new("shape");
+        // 30 levels deep, plus 60 sibling directories with files.
+        let mut deep = String::new();
+        for level in 0..30 {
+            deep.push_str(&format!("level{level}/"));
+        }
+        tree.write(&format!("{deep}bottom.bin"), 11);
+        for number in 0..60 {
+            tree.write(&format!("wide/dir{number}/a.txt"), 1);
+            tree.write(&format!("wide/dir{number}/b.txt"), 2);
+        }
+        for threads in [1, 2, 3, 8] {
+            let mut index = Index::open_in_memory().unwrap();
+            let options = ScanOptions { threads, ..ScanOptions::default() };
+            let summary = index.scan(&tree.0, &options, &NoProgress, &CancelToken::new()).unwrap();
+            assert_eq!(summary.files, 121, "threads={threads}");
+            assert_eq!(summary.dirs, 1 + 30 + 1 + 60, "threads={threads}");
+            assert_eq!(summary.total_bytes, 11 + 60 * 3, "threads={threads}");
+            let deepest = index.largest_files(summary.root_id, 1).unwrap();
+            assert_eq!(deepest[0].bytes, 11);
+            assert!(deepest[0].path.ends_with("bottom.bin"));
+        }
+    }
+
+    #[test]
+    fn repeated_parallel_scans_never_hang_or_lose_entries() {
+        let tree = TempTree::new("repeat");
+        for number in 0..200 {
+            tree.write(&format!("d{}/e{}/f{number}.dat", number % 13, number % 5), 3);
+        }
+        for round in 0..30 {
+            let mut index = Index::open_in_memory().unwrap();
+            let options = ScanOptions { threads: 6, ..ScanOptions::default() };
+            let summary = index.scan(&tree.0, &options, &NoProgress, &CancelToken::new()).unwrap();
+            assert_eq!(summary.files, 200, "round {round}");
+            assert_eq!(summary.total_bytes, 600, "round {round}");
+        }
+    }
+
+    #[test]
+    fn cancelling_a_large_parallel_scan_terminates_promptly() {
+        let tree = TempTree::new("cancel-large");
+        for number in 0..600 {
+            tree.write(&format!("d{}/f{number}.dat", number % 40), 1);
+        }
+        let mut index = Index::open_in_memory().unwrap();
+        let cancel = CancelToken::new();
+        let trigger = cancel.clone();
+        let sink = move |_: ScanProgress| trigger.cancel();
+        let options = ScanOptions { threads: 4, progress_interval: 10 };
+        let result = index.scan(&tree.0, &options, &sink, &cancel);
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries"), 0);
+    }
+
+    // ---- incremental rescan ----
+
+    use crate::index::{Change, ChangeKind as Kind};
+
+    fn changes(index: &Index, summary: &ScanSummary) -> Vec<Change> {
+        let mut changes = index.changes_of_scan(summary.scan_id).unwrap();
+        changes.sort_by(|a, b| a.path.cmp(&b.path));
+        changes
+    }
+
+    fn entry_ids(index: &Index) -> Vec<(String, i64)> {
+        let mut statement = index
+            .connection()
+            .prepare("SELECT name, id FROM entries ORDER BY id")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    fn subtree(index: &Index, name: &str) -> (i64, i64) {
+        index
+            .connection()
+            .query_row(
+                "SELECT subtree_bytes, subtree_files FROM entries WHERE name = ?1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn the_first_scan_is_a_baseline_without_changes() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        let first = scan(&mut index, &tree.0).unwrap();
+        assert!(first.first_scan);
+        assert_eq!(first.changes, ChangeCounts::default());
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM changes"), 0);
+    }
+
+    #[test]
+    fn an_unchanged_rescan_records_nothing_and_rewrites_nothing() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        let first = scan(&mut index, &tree.0).unwrap();
+        let ids_before = entry_ids(&index);
+
+        let second = scan(&mut index, &tree.0).unwrap();
+        assert!(!second.first_scan);
+        assert_eq!(second.changes, ChangeCounts::default());
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM changes"), 0);
+        assert_eq!(entry_ids(&index), ids_before, "row ids must be stable");
+        // Untouched rows still point at the scan that wrote them.
+        assert_eq!(
+            count(
+                &index,
+                &format!("SELECT COUNT(*) FROM entries WHERE last_seen_scan != {}", first.scan_id)
+            ),
+            0
+        );
+        assert_eq!((second.files, second.dirs, second.total_bytes), (first.files, first.dirs, first.total_bytes));
+    }
+
+    #[test]
+    fn detects_added_removed_and_modified_files() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        scan(&mut index, &tree.0).unwrap();
+
+        std::fs::remove_file(tree.0.join("photo.PNG")).unwrap(); // -20
+        tree.write("projects/new.bin", 7); // +7
+        tree.write("projects/app.rs", 25); // 10 -> 25
+        let second = scan(&mut index, &tree.0).unwrap();
+
+        assert_eq!(second.changes, ChangeCounts { added: 1, removed: 1, modified: 1 });
+        let found = changes(&index, &second);
+        assert_eq!(found.len(), 3);
+        let by_name = |name: &str| found.iter().find(|c| c.path.ends_with(name)).unwrap();
+        assert_eq!(by_name("photo.PNG").kind, Kind::Removed);
+        assert_eq!((by_name("photo.PNG").old_size, by_name("photo.PNG").new_size), (Some(20), None));
+        assert_eq!(by_name("new.bin").kind, Kind::Added);
+        assert_eq!((by_name("new.bin").old_size, by_name("new.bin").new_size), (None, Some(7)));
+        assert_eq!(by_name("app.rs").kind, Kind::Modified);
+        assert_eq!((by_name("app.rs").old_size, by_name("app.rs").new_size), (Some(10), Some(25)));
+        assert!(found.iter().all(|c| !c.is_dir));
+        assert_eq!(second.total_bytes, 40 - 20 + 7 + 15);
+    }
+
+    #[test]
+    fn a_changed_modification_time_alone_counts_as_modified() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        scan(&mut index, &tree.0).unwrap();
+
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(tree.0.join("photo.PNG"))
+            .unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+        drop(file);
+
+        let second = scan(&mut index, &tree.0).unwrap();
+        assert_eq!(second.changes, ChangeCounts { added: 0, removed: 0, modified: 1 });
+        let found = changes(&index, &second);
+        assert_eq!((found[0].old_size, found[0].new_size), (Some(20), Some(20)));
+    }
+
+    #[test]
+    fn a_new_directory_is_one_change_with_its_subtree_size() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        scan(&mut index, &tree.0).unwrap();
+
+        for number in 0..30 {
+            tree.write(&format!("fresh/inner/f{number}.dat"), 10);
+        }
+        let second = scan(&mut index, &tree.0).unwrap();
+
+        assert_eq!(second.changes, ChangeCounts { added: 1, removed: 0, modified: 0 });
+        let found = changes(&index, &second);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].is_dir);
+        assert!(found[0].path.ends_with("fresh"));
+        assert_eq!(found[0].new_size, Some(300));
+        // The rows themselves exist.
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name LIKE 'f%.dat'"), 30);
+        assert_eq!(subtree(&index, "fresh"), (300, 30));
+    }
+
+    #[test]
+    fn a_removed_directory_is_one_change_and_its_rows_disappear() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        scan(&mut index, &tree.0).unwrap();
+
+        std::fs::remove_dir_all(tree.0.join("projects")).unwrap(); // 17 bytes, 3 files
+        let second = scan(&mut index, &tree.0).unwrap();
+
+        assert_eq!(second.changes, ChangeCounts { added: 0, removed: 1, modified: 0 });
+        let found = changes(&index, &second);
+        assert!(found[0].is_dir);
+        assert!(found[0].path.ends_with("projects"));
+        assert_eq!(found[0].old_size, Some(17));
+        assert_eq!(
+            count(&index, "SELECT COUNT(*) FROM entries WHERE name IN ('projects','deep','app.rs','notes.txt','summary.TXT')"),
+            0
+        );
+        assert_eq!(second.total_bytes, 23);
+    }
+
+    #[test]
+    fn ancestor_totals_follow_a_deep_change_and_siblings_stay_put() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        scan(&mut index, &tree.0).unwrap();
+
+        tree.write("projects/deep/summary.TXT", 102); // 2 -> 102
+        let second = scan(&mut index, &tree.0).unwrap();
+
+        assert_eq!(subtree(&index, "deep"), (102, 1));
+        assert_eq!(subtree(&index, "projects"), (117, 3));
+        let root: (i64, i64) = index
+            .connection()
+            .query_row(
+                "SELECT subtree_bytes, subtree_files FROM entries WHERE parent_id IS NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(root, (140, 5));
+        assert_eq!(subtree(&index, "empty"), (0, 0));
+        assert_eq!(second.total_bytes, 140);
+    }
+
+    #[test]
+    fn a_file_replaced_by_a_directory_of_the_same_name_is_removed_and_added() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        scan(&mut index, &tree.0).unwrap();
+
+        std::fs::remove_file(tree.0.join("photo.PNG")).unwrap();
+        tree.write("photo.PNG/inside.txt", 4);
+        let second = scan(&mut index, &tree.0).unwrap();
+
+        assert_eq!(second.changes, ChangeCounts { added: 1, removed: 1, modified: 0 });
+        let found = changes(&index, &second);
+        assert!(found.iter().any(|c| c.kind == Kind::Removed && !c.is_dir));
+        assert!(found.iter().any(|c| c.kind == Kind::Added && c.is_dir && c.new_size == Some(4)));
+    }
+
+    #[test]
+    fn cancelling_an_incremental_scan_keeps_rows_and_change_history() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        scan(&mut index, &tree.0).unwrap();
+        tree.write("extra.bin", 5);
+        let history = scan(&mut index, &tree.0).unwrap();
+        assert_eq!(history.changes.added, 1);
+
+        std::fs::remove_file(tree.0.join("photo.PNG")).unwrap();
+        for number in 0..40 {
+            tree.write(&format!("burst/f{number}.dat"), 1);
+        }
+        let cancel = CancelToken::new();
+        let trigger = cancel.clone();
+        let sink = move |_: ScanProgress| trigger.cancel();
+        let options = ScanOptions { threads: 1, progress_interval: 1 };
+        assert!(matches!(
+            index.scan(&tree.0, &options, &sink, &cancel),
+            Err(Error::Cancelled)
+        ));
+
+        // photo.PNG is still in the index, nothing from the cancelled run was kept.
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'photo.PNG'"), 1);
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'burst'"), 0);
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM changes"), 1);
+
+        // A later full run still sees the right differences.
+        let after = scan(&mut index, &tree.0).unwrap();
+        assert_eq!(after.changes, ChangeCounts { added: 1, removed: 1, modified: 0 });
+    }
+
+    #[test]
+    fn parallel_rescans_find_exactly_the_same_changes_as_serial_ones() {
+        let tree = sample_tree();
+        for number in 0..80 {
+            tree.write(&format!("bulk/d{}/f{number}.dat", number % 9), number + 1);
+        }
+        let mut serial = Index::open_in_memory().unwrap();
+        let mut parallel = Index::open_in_memory().unwrap();
+        let one = ScanOptions { threads: 1, ..ScanOptions::default() };
+        let many = ScanOptions { threads: 6, ..ScanOptions::default() };
+        serial.scan(&tree.0, &one, &NoProgress, &CancelToken::new()).unwrap();
+        parallel.scan(&tree.0, &many, &NoProgress, &CancelToken::new()).unwrap();
+
+        for number in 0..80 {
+            match number % 4 {
+                0 => std::fs::remove_file(tree.0.join(format!("bulk/d{}/f{number}.dat", number % 9))).unwrap(),
+                1 => tree.write(&format!("bulk/d{}/f{number}.dat", number % 9), 500),
+                2 => tree.write(&format!("bulk/new{}/g{number}.dat", number % 3), 3),
+                _ => {}
+            }
+        }
+        let a = serial.scan(&tree.0, &one, &NoProgress, &CancelToken::new()).unwrap();
+        let b = parallel.scan(&tree.0, &many, &NoProgress, &CancelToken::new()).unwrap();
+        assert_eq!(a.changes, b.changes);
+        assert_eq!((a.files, a.dirs, a.total_bytes), (b.files, b.dirs, b.total_bytes));
+        assert_eq!(changes(&serial, &a), changes(&parallel, &b));
+        assert_eq!(a.changes.removed, 20);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_keeps_its_stored_rows_and_totals() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        scan(&mut index, &tree.0).unwrap();
+
+        let locked = tree.0.join("projects");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let enforced = std::fs::read_dir(&locked).is_err();
+        let second = scan(&mut index, &tree.0);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let second = second.unwrap();
+
+        if !enforced {
+            return; // running as root: permissions are not enforced here
+        }
+        assert_eq!(second.skipped_dirs, 1);
+        assert_eq!(second.changes, ChangeCounts::default(), "unreadable is not removed");
+        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'app.rs'"), 1);
+        assert_eq!(subtree(&index, "projects"), (17, 3));
+        assert_eq!((second.files, second.total_bytes), (5, 40));
+    }
+}

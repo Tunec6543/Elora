@@ -1,0 +1,99 @@
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The single error type of the core. Replaces `String` errors of the prototype.
+#[derive(Debug)]
+pub enum Error {
+    /// I/O failure, optionally tied to a path.
+    Io {
+        path: Option<PathBuf>,
+        source: io::Error,
+    },
+    /// The operation was cancelled through a `CancelToken`.
+    Cancelled,
+    /// The operating system could not provide the requested information.
+    System(String),
+    /// SQLite failure.
+    Database(rusqlite::Error),
+    /// The database file was created by a newer Elora than this build.
+    DatabaseTooNew { found: u32, supported: u32 },
+}
+
+impl Error {
+    pub fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
+        Self::Io {
+            path: Some(path.into()),
+            source,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io {
+                path: Some(path),
+                source,
+            } => write!(f, "{}: {source}", path.display()),
+            Self::Io { path: None, source } => write!(f, "{source}"),
+            Self::Cancelled => f.write_str("operation cancelled"),
+            Self::System(message) => f.write_str(message),
+            Self::Database(error) => write!(f, "database error: {error}"),
+            Self::DatabaseTooNew { found, supported } => write!(
+                f,
+                "database schema version {found} is newer than supported version {supported}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Database(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(source: io::Error) -> Self {
+        Self::Io { path: None, source }
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_error_with_path_mentions_the_path() {
+        let error = Error::io("C:\\data", io::Error::other("boom"));
+        let text = error.to_string();
+        assert!(text.contains("data"));
+        assert!(text.contains("boom"));
+    }
+
+    #[test]
+    fn cancelled_has_a_stable_message() {
+        assert_eq!(Error::Cancelled.to_string(), "operation cancelled");
+    }
+
+    #[test]
+    fn io_error_exposes_its_source() {
+        use std::error::Error as _;
+        let error = Error::from(io::Error::other("x"));
+        assert!(error.source().is_some());
+        assert!(Error::Cancelled.source().is_none());
+    }
+}
