@@ -13,6 +13,8 @@ use elora_core::format::format_size;
 use elora_core::index::Index;
 use elora_core::progress::CancelToken;
 use elora_core::scan::{ScanOptions, ScanProgress};
+use elora_core::volume::probe::SysinfoProbe;
+use elora_core::volume::registry::VolumeRegistry;
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -20,7 +22,12 @@ fn main() {
         eprintln!("usage: scan <folder> [threads] [verify]");
         std::process::exit(2);
     };
-    let threads = args.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+    // `absolute` keeps the drive-letter form; `canonicalize` would produce \\?\C:\... on Windows.
+    let root = std::path::absolute(&root).expect("absolute path");
+    let threads = args
+        .next()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
     let verify = args.next().is_some_and(|value| value == "verify");
 
     // ELORA_DB keeps the database outside the scanned tree and between runs:
@@ -47,6 +54,28 @@ fn main() {
     }
     let mut index = Index::open(&database).expect("open index");
 
+    // Which volume is this folder on? Identity comes from the registry, not from the path.
+    let mut registry = VolumeRegistry::new(SysinfoProbe);
+    registry.refresh(&mut index).expect("refresh volumes");
+    let Some((lease, scope)) = registry.lease_for_path(&root) else {
+        eprintln!("no connected volume contains {}", root.display());
+        std::process::exit(1);
+    };
+    let volume = index
+        .volume(lease.volume_id)
+        .expect("volume")
+        .expect("volume row");
+    println!(
+        "volume {}: mounted at {}, {} '{}', {:?}, identity {:?}, scope '{}'",
+        volume.id,
+        lease.mount_point.display(),
+        volume.file_system,
+        volume.label,
+        volume.media,
+        volume.confidence,
+        scope.display()
+    );
+
     let started = Instant::now();
     let sink = |progress: ScanProgress| {
         eprint!(
@@ -61,7 +90,7 @@ fn main() {
         ..ScanOptions::default()
     };
     let summary = index
-        .scan(&root, &options, &sink, &CancelToken::new())
+        .scan(&lease, &scope, &options, &sink, &CancelToken::new())
         .expect("scan failed");
     let elapsed = started.elapsed();
     eprintln!();
@@ -83,11 +112,16 @@ fn main() {
             "changes since the previous scan: +{} added, -{} removed, ~{} modified",
             summary.changes.added, summary.changes.removed, summary.changes.modified
         );
-        for change in index.changes_of_scan(summary.scan_id).expect("changes").iter().take(10) {
+        for change in index
+            .changes_of_scan(summary.scan_id)
+            .expect("changes")
+            .iter()
+            .take(10)
+        {
             println!(
                 "  {:?} {}{}  {} -> {}",
                 change.kind,
-                change.path.display(),
+                lease.absolute(&change.path).display(),
                 if change.is_dir { "\\" } else { "" },
                 change.old_size.map_or("-".into(), format_size),
                 change.new_size.map_or("-".into(), format_size),
@@ -98,7 +132,11 @@ fn main() {
         println!("skipped: {}  ({reason})", path.display());
     }
     for file in index.largest_files(summary.root_id, 5).expect("query") {
-        println!("{:>10}  {}", format_size(file.bytes), file.path.display());
+        println!(
+            "{:>10}  {}",
+            format_size(file.bytes),
+            lease.absolute(&file.path).display()
+        );
     }
 
     if verify {

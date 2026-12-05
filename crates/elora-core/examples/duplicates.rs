@@ -11,6 +11,8 @@ use elora_core::format::format_size;
 use elora_core::index::Index;
 use elora_core::progress::{CancelToken, NoProgress};
 use elora_core::scan::ScanOptions;
+use elora_core::volume::probe::SysinfoProbe;
+use elora_core::volume::registry::VolumeRegistry;
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -37,12 +39,23 @@ fn main() {
         eprintln!("warning: the database is inside the scanned folder; set ELORA_DB elsewhere.");
     }
     let mut index = Index::open(&database).expect("open index");
+    let root = std::path::absolute(&root).expect("absolute path");
+    let mut registry = VolumeRegistry::new(SysinfoProbe);
+    registry.refresh(&mut index).expect("refresh volumes");
+    let Some((lease, scope)) = registry.lease_for_path(&root) else {
+        eprintln!("no connected volume contains {}", root.display());
+        std::process::exit(1);
+    };
 
     let started = Instant::now();
     let scan = index
         .scan(
-            &root,
-            &ScanOptions { threads, ..ScanOptions::default() },
+            &lease,
+            &scope,
+            &ScanOptions {
+                threads,
+                ..ScanOptions::default()
+            },
             &NoProgress,
             &CancelToken::new(),
         )
@@ -71,8 +84,12 @@ fn main() {
     };
     let report = index
         .find_duplicates(
+            &lease,
             scan.root_id,
-            &DuplicateOptions { min_size: min_kb * 1024, threads },
+            &DuplicateOptions {
+                min_size: min_kb * 1024,
+                threads,
+            },
             &sink,
             &CancelToken::new(),
         )
@@ -113,7 +130,11 @@ fn main() {
             if file.also_linked.is_empty() {
                 println!("    {}", file.path.display());
             } else {
-                println!("    {}  (+{} hard links)", file.path.display(), file.also_linked.len());
+                println!(
+                    "    {}  (+{} hard links)",
+                    file.path.display(),
+                    file.also_linked.len()
+                );
             }
         }
         if group.files.len() > 4 {

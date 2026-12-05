@@ -15,17 +15,16 @@
 //! reclaimable space. Links located outside the scanned root are not visible.
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use file_id::{FileId, get_file_id};
-
+use crate::fs::{FileId, Fs, FsFile};
 use crate::index::Index;
 use crate::index::queries::PathResolver;
 use crate::progress::{CancelToken, ProgressSink};
+use crate::volume::registry::VolumeLease;
 use crate::{Error, Result};
 
 const SAMPLE: u64 = 4096;
@@ -148,10 +147,15 @@ enum Feed {
 impl Index {
     /// Finds duplicate files among the indexed files of `root_id`.
     ///
+    /// The lease says where the volume is mounted right now (the index stores only
+    /// volume-relative paths); the root must belong to the leased volume. Paths in
+    /// the report are absolute under that mount point.
+    ///
     /// Reads only the index and the files themselves; hashing runs on worker
     /// threads, the database is used on the calling thread before they start.
     pub fn find_duplicates(
         &self,
+        lease: &VolumeLease,
         root_id: i64,
         options: &DuplicateOptions,
         progress: &dyn ProgressSink<DuplicateProgress>,
@@ -164,13 +168,25 @@ impl Index {
         }
         .max(1);
 
+        let root = self.root(root_id)?.ok_or(Error::RootNotInVolume {
+            root_id,
+            volume_id: lease.volume_id.0,
+        })?;
+        if root.volume_id != lease.volume_id {
+            return Err(Error::RootNotInVolume {
+                root_id,
+                volume_id: lease.volume_id.0,
+            });
+        }
+
         report(progress, DuplicateStage::Collecting, 0, 0, 0);
-        let candidates = self.collect_candidates(root_id, options.min_size, cancel)?;
+        let candidates = self.collect_candidates(lease, root_id, options.min_size, cancel)?;
         let mut stats = DuplicateStats {
             candidates: candidates.len() as u64,
             ..DuplicateStats::default()
         };
         let bytes_read = AtomicU64::new(0);
+        let fs: &dyn Fs = self.fs().as_ref();
 
         // Stage 2: quick hash of every candidate.
         let order = by_path(&candidates, (0..candidates.len()).collect());
@@ -183,7 +199,7 @@ impl Index {
             &bytes_read,
             |&index, buffer| {
                 let candidate = &candidates[index];
-                quick_hash(candidate, buffer, &bytes_read, cancel)
+                quick_hash(fs, candidate, buffer, &bytes_read, cancel)
             },
         )?;
 
@@ -231,7 +247,7 @@ impl Index {
             progress,
             DuplicateStage::Identity,
             &bytes_read,
-            |&index, _| Ok(get_file_id(&candidates[index].path).ok()),
+            |&index, _| Ok(fs.file_id(&candidates[index].path).ok()),
         )?;
         let id_of: HashMap<usize, FileId> = survivors
             .iter()
@@ -284,7 +300,7 @@ impl Index {
             &bytes_read,
             |&index, buffer| {
                 let candidate = &candidates[index];
-                full_hash(candidate, buffer, &bytes_read, cancel)
+                full_hash(fs, candidate, buffer, &bytes_read, cancel)
             },
         )?;
         let mut confirmed: HashMap<(u64, [u8; 32]), Vec<usize>> = HashMap::new();
@@ -349,6 +365,7 @@ impl Index {
     /// Stage 1: files whose size is shared with at least one other file.
     fn collect_candidates(
         &self,
+        lease: &VolumeLease,
         root_id: i64,
         min_size: u64,
         cancel: &CancelToken,
@@ -382,7 +399,7 @@ impl Index {
             }
             let Some(parent) = parent else { continue };
             candidates.push(Candidate {
-                path: resolver.directory(parent)?.join(name),
+                path: lease.absolute(&resolver.directory(parent)?.join(name)),
                 size: crate::index::from_sql_integer(size)?,
                 modified,
             });
@@ -482,7 +499,7 @@ fn run_parallel<T: Send>(
 }
 
 fn feed(
-    file: &mut File,
+    file: &mut dyn Read,
     hasher: &mut blake3::Hasher,
     length: u64,
     buffer: &mut [u8],
@@ -507,10 +524,10 @@ fn feed(
 }
 
 /// Opens the file and checks that it still has the indexed size.
-fn open_checked(candidate: &Candidate) -> std::result::Result<File, Outcome> {
-    let file = File::open(&candidate.path).map_err(|error| Outcome::Unreadable(error.to_string()))?;
+fn open_checked(fs: &dyn Fs, candidate: &Candidate) -> std::result::Result<Box<dyn FsFile>, Outcome> {
+    let file = fs.open(&candidate.path).map_err(|error| Outcome::Unreadable(error.to_string()))?;
     match file.metadata() {
-        Ok(metadata) if metadata.len() == candidate.size => Ok(file),
+        Ok(metadata) if metadata.len == candidate.size => Ok(file),
         Ok(_) => Err(Outcome::Changed),
         Err(error) => Err(Outcome::Unreadable(error.to_string())),
     }
@@ -529,12 +546,13 @@ fn finish(result: io::Result<Feed>, hasher: &blake3::Hasher, complete: bool) -> 
 }
 
 fn quick_hash(
+    fs: &dyn Fs,
     candidate: &Candidate,
     buffer: &mut [u8],
     bytes_read: &AtomicU64,
     cancel: &CancelToken,
 ) -> Result<Outcome> {
-    let mut file = match open_checked(candidate) {
+    let mut file = match open_checked(fs, candidate) {
         Ok(file) => file,
         Err(outcome) => return Ok(outcome),
     };
@@ -558,12 +576,13 @@ fn quick_hash(
 }
 
 fn full_hash(
+    fs: &dyn Fs,
     candidate: &Candidate,
     buffer: &mut [u8],
     bytes_read: &AtomicU64,
     cancel: &CancelToken,
 ) -> Result<Outcome> {
-    let mut file = match open_checked(candidate) {
+    let mut file = match open_checked(fs, candidate) {
         Ok(file) => file,
         Err(outcome) => return Ok(outcome),
     };
@@ -611,21 +630,22 @@ mod tests {
         }
     }
 
-    fn scanned(tree: &TempTree) -> (Index, i64) {
+    fn scanned(tree: &TempTree) -> (Index, i64, VolumeLease) {
         let mut index = Index::open_in_memory().unwrap();
+        let lease = crate::testutil::test_lease(&index, &tree.0);
         let summary = index
-            .scan(&tree.0, &ScanOptions::default(), &NoProgress, &CancelToken::new())
+            .scan(&lease, Path::new(""), &ScanOptions::default(), &NoProgress, &CancelToken::new())
             .unwrap();
-        (index, summary.root_id)
+        (index, summary.root_id, lease)
     }
 
     fn options(min_size: u64) -> DuplicateOptions {
         DuplicateOptions { min_size, threads: 0 }
     }
 
-    fn find(index: &Index, root: i64, min_size: u64) -> DuplicateReport {
+    fn find(index: &Index, lease: &VolumeLease, root: i64, min_size: u64) -> DuplicateReport {
         index
-            .find_duplicates(root, &options(min_size), &NoProgress, &CancelToken::new())
+            .find_duplicates(lease, root, &options(min_size), &NoProgress, &CancelToken::new())
             .unwrap()
     }
 
@@ -663,8 +683,8 @@ mod tests {
         // unique size
         tree.write("a/unique.dat", &content(5, 777));
 
-        let (index, root) = scanned(&tree);
-        let report = find(&index, root, 1);
+        let (index, root, lease) = scanned(&tree);
+        let report = find(&index, &lease, root, 1);
 
         assert_eq!(report.groups.len(), 2, "{:?}", report.groups);
         // largest reclaimable first: 3 x 100000 -> 200000, then 2 x 1000 -> 1000
@@ -687,8 +707,8 @@ mod tests {
         b[25_000] = 11;
         tree.write("a.bin", &a);
         tree.write("b.bin", &b);
-        let (index, root) = scanned(&tree);
-        let report = find(&index, root, 1);
+        let (index, root, lease) = scanned(&tree);
+        let report = find(&index, &lease, root, 1);
         assert!(report.groups.is_empty());
         assert_eq!(report.stats.full_hashed, 2, "the quick hash cannot tell them apart");
     }
@@ -702,14 +722,14 @@ mod tests {
         tree.write("s2", &content(1, 100));
         tree.write("l1", &content(1, 5000));
         tree.write("l2", &content(1, 5000));
-        let (index, root) = scanned(&tree);
+        let (index, root, lease) = scanned(&tree);
 
-        let everything = find(&index, root, 0);
+        let everything = find(&index, &lease, root, 0);
         assert_eq!(everything.groups.len(), 2, "empty files are never a group");
-        let only_large = find(&index, root, 1000);
+        let only_large = find(&index, &lease, root, 1000);
         assert_eq!(only_large.groups.len(), 1);
         assert_eq!(only_large.groups[0].size, 5000);
-        assert_eq!(find(&index, root, 1_000_000).groups.len(), 0);
+        assert_eq!(find(&index, &lease, root, 1_000_000).groups.len(), 0);
     }
 
     #[test]
@@ -719,11 +739,11 @@ mod tests {
         tree.write("two.bin", &content(4, 20_000));
         tree.write("three.bin", &content(4, 20_000));
         tree.write("four.bin", &content(8, 20_000));
-        let (index, root) = scanned(&tree);
+        let (index, root, lease) = scanned(&tree);
 
         tree.write("one.bin", &content(4, 21_000)); // size changed after the scan
         std::fs::remove_file(tree.path("two.bin")).unwrap(); // deleted after the scan
-        let report = find(&index, root, 1);
+        let report = find(&index, &lease, root, 1);
 
         assert_eq!(report.stats.changed, 1);
         assert_eq!(report.stats.unreadable, 1);
@@ -739,10 +759,10 @@ mod tests {
                 tree.write(&format!("g{group}/copy{copy}.bin"), &data);
             }
         }
-        let (index, root) = scanned(&tree);
+        let (index, root, lease) = scanned(&tree);
         let run = |threads| {
             index
-                .find_duplicates(root, &DuplicateOptions { min_size: 1, threads }, &NoProgress, &CancelToken::new())
+                .find_duplicates(&lease, root, &DuplicateOptions { min_size: 1, threads }, &NoProgress, &CancelToken::new())
                 .unwrap()
         };
         let serial = run(1);
@@ -757,10 +777,10 @@ mod tests {
         for number in 0..40 {
             tree.write(&format!("f{number}.bin"), &content(6, 30_000));
         }
-        let (index, root) = scanned(&tree);
+        let (index, root, lease) = scanned(&tree);
         let cancel = CancelToken::new();
         cancel.cancel();
-        let result = index.find_duplicates(root, &options(1), &NoProgress, &cancel);
+        let result = index.find_duplicates(&lease, root, &options(1), &NoProgress, &cancel);
         assert!(matches!(result, Err(Error::Cancelled)));
     }
 
@@ -770,11 +790,11 @@ mod tests {
         let data = content(2, 30_000);
         tree.write("x.bin", &data);
         tree.write("y.bin", &data);
-        let (index, root) = scanned(&tree);
+        let (index, root, lease) = scanned(&tree);
         let events = Mutex::new(Vec::new());
         let sink = |event: DuplicateProgress| events.lock().unwrap().push(event);
         let report = index
-            .find_duplicates(root, &options(1), &sink, &CancelToken::new())
+            .find_duplicates(&lease, root, &options(1), &sink, &CancelToken::new())
             .unwrap();
         assert_eq!(report.groups.len(), 1);
 
@@ -796,8 +816,8 @@ mod tests {
         let file = std::fs::OpenOptions::new().write(true).open(tree.path("old.bin")).unwrap();
         file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
         drop(file);
-        let (index, root) = scanned(&tree);
-        let report = find(&index, root, 1);
+        let (index, root, lease) = scanned(&tree);
+        let report = find(&index, &lease, root, 1);
         let old = report.groups[0].files.iter().find(|f| f.path.ends_with("old.bin")).unwrap();
         let new = report.groups[0].files.iter().find(|f| f.path.ends_with("new.bin")).unwrap();
         assert_eq!(old.modified, Some(1_000_000_000));
@@ -815,8 +835,8 @@ mod tests {
         std::fs::hard_link(tree.path("a/orig.bin"), tree.path("c/link2.bin")).unwrap();
         tree.write("d/copy.bin", &data); // a real, independent duplicate
 
-        let (index, root) = scanned(&tree);
-        let report = find(&index, root, 1);
+        let (index, root, lease) = scanned(&tree);
+        let report = find(&index, &lease, root, 1);
 
         assert_eq!(report.groups.len(), 1);
         let group = &report.groups[0];
@@ -842,8 +862,8 @@ mod tests {
         tree.write("one.bin", &content(1, 30_000));
         std::fs::hard_link(tree.path("one.bin"), tree.path("two.bin")).unwrap();
         std::fs::hard_link(tree.path("one.bin"), tree.path("three.bin")).unwrap();
-        let (index, root) = scanned(&tree);
-        let report = find(&index, root, 1);
+        let (index, root, lease) = scanned(&tree);
+        let report = find(&index, &lease, root, 1);
         assert!(report.groups.is_empty());
         assert_eq!(report.stats.hard_link_only_sets, 1);
         assert_eq!(report.stats.hard_link_aliases, 2);
@@ -856,8 +876,8 @@ mod tests {
         tree.write("s1.txt", &content(2, 3000));
         std::fs::hard_link(tree.path("s1.txt"), tree.path("s1_link.txt")).unwrap();
         tree.write("s2.txt", &content(2, 3000));
-        let (index, root) = scanned(&tree);
-        let report = find(&index, root, 1);
+        let (index, root, lease) = scanned(&tree);
+        let report = find(&index, &lease, root, 1);
         assert_eq!(report.groups.len(), 1);
         assert_eq!(report.groups[0].files.len(), 2);
         assert_eq!(report.groups[0].reclaimable_bytes(), 3000);
@@ -871,11 +891,11 @@ mod tests {
         tree.write("keep2.bin", &content(4, 20_000));
         tree.write("gone.bin", &content(4, 20_000));
         tree.write("grown.bin", &content(4, 20_000));
-        let (index, root) = scanned(&tree);
+        let (index, root, lease) = scanned(&tree);
         std::fs::remove_file(tree.path("gone.bin")).unwrap();
         tree.write("grown.bin", &content(4, 25_000));
 
-        let report = find(&index, root, 1);
+        let report = find(&index, &lease, root, 1);
         assert_eq!(report.groups.len(), 1);
         assert_eq!(report.skipped.len(), 2);
         let gone = report.skipped.iter().find(|(p, _)| p.ends_with("gone.bin")).unwrap();

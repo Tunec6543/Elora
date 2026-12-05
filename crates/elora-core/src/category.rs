@@ -71,7 +71,9 @@ impl FileCategory {
     }
 
     pub fn from_storage_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|category| category.storage_key() == key)
+        Self::ALL
+            .into_iter()
+            .find(|category| category.storage_key() == key)
     }
 }
 
@@ -81,31 +83,64 @@ mod tests {
 
     #[test]
     fn classifies_by_extension_case_insensitively() {
-        assert_eq!(FileCategory::from_path(Path::new("a/Report.PDF")), FileCategory::Document);
-        assert_eq!(FileCategory::from_path(Path::new("photo.JpG")), FileCategory::Image);
-        assert_eq!(FileCategory::from_path(Path::new("song.flac")), FileCategory::Audio);
-        assert_eq!(FileCategory::from_path(Path::new("movie.mkv")), FileCategory::Video);
-        assert_eq!(FileCategory::from_path(Path::new("backup.7z")), FileCategory::Archive);
-        assert_eq!(FileCategory::from_path(Path::new("main.rs")), FileCategory::Code);
+        assert_eq!(
+            FileCategory::from_path(Path::new("a/Report.PDF")),
+            FileCategory::Document
+        );
+        assert_eq!(
+            FileCategory::from_path(Path::new("photo.JpG")),
+            FileCategory::Image
+        );
+        assert_eq!(
+            FileCategory::from_path(Path::new("song.flac")),
+            FileCategory::Audio
+        );
+        assert_eq!(
+            FileCategory::from_path(Path::new("movie.mkv")),
+            FileCategory::Video
+        );
+        assert_eq!(
+            FileCategory::from_path(Path::new("backup.7z")),
+            FileCategory::Archive
+        );
+        assert_eq!(
+            FileCategory::from_path(Path::new("main.rs")),
+            FileCategory::Code
+        );
     }
 
     #[test]
     fn unknown_or_missing_extension_is_other() {
-        assert_eq!(FileCategory::from_path(Path::new("Makefile")), FileCategory::Other);
-        assert_eq!(FileCategory::from_path(Path::new("data.unknownext")), FileCategory::Other);
+        assert_eq!(
+            FileCategory::from_path(Path::new("Makefile")),
+            FileCategory::Other
+        );
+        assert_eq!(
+            FileCategory::from_path(Path::new("data.unknownext")),
+            FileCategory::Other
+        );
         assert_eq!(FileCategory::from_extension(""), FileCategory::Other);
     }
 
     #[test]
     fn only_the_last_extension_counts() {
-        assert_eq!(FileCategory::from_path(Path::new("archive.tar.gz")), FileCategory::Archive);
-        assert_eq!(FileCategory::from_path(Path::new("notes.txt.exe")), FileCategory::Other);
+        assert_eq!(
+            FileCategory::from_path(Path::new("archive.tar.gz")),
+            FileCategory::Archive
+        );
+        assert_eq!(
+            FileCategory::from_path(Path::new("notes.txt.exe")),
+            FileCategory::Other
+        );
     }
 
     #[test]
     fn storage_keys_round_trip_and_are_unique() {
         for category in FileCategory::ALL {
-            assert_eq!(FileCategory::from_storage_key(category.storage_key()), Some(category));
+            assert_eq!(
+                FileCategory::from_storage_key(category.storage_key()),
+                Some(category)
+            );
         }
         assert_eq!(FileCategory::from_storage_key("nope"), None);
         let mut keys: Vec<_> = FileCategory::ALL.iter().map(|c| c.storage_key()).collect();
@@ -120,7 +155,9 @@ mod tests {
         let keys: Vec<_> = FileCategory::ALL.iter().map(|c| c.storage_key()).collect();
         assert_eq!(
             keys,
-            ["document", "image", "audio", "video", "archive", "code", "other"]
+            [
+                "document", "image", "audio", "video", "archive", "code", "other"
+            ]
         );
     }
 }

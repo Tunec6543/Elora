@@ -19,7 +19,32 @@ pub enum Error {
     /// SQLite failure.
     Database(rusqlite::Error),
     /// The database file was created by a newer Elora than this build.
-    DatabaseTooNew { found: u32, supported: u32 },
+    DatabaseTooNew {
+        found: u32,
+        supported: u32,
+    },
+    /// A scan scope is not a clean path relative to the volume root.
+    InvalidScope(String),
+    /// A scan scope contains, or is contained in, another scope of the same volume.
+    OverlappingScope {
+        existing: String,
+        requested: String,
+    },
+    /// The files found on the volume do not match the index stored for it: it is
+    /// probably a different device (or its content was replaced). Nothing was changed.
+    IdentityMismatch {
+        volume_id: i64,
+        checked: u32,
+        matched: u32,
+    },
+    VolumeNotFound(i64),
+    /// The operation needs the volume to be connected.
+    VolumeOffline(i64),
+    /// The root does not belong to the volume of the given lease.
+    RootNotInVolume {
+        root_id: i64,
+        volume_id: i64,
+    },
 }
 
 impl Error {
@@ -46,6 +71,27 @@ impl fmt::Display for Error {
                 f,
                 "database schema version {found} is newer than supported version {supported}"
             ),
+            Self::InvalidScope(reason) => write!(f, "invalid scan scope: {reason}"),
+            Self::OverlappingScope {
+                existing,
+                requested,
+            } => write!(
+                f,
+                "scan scope '{requested}' overlaps the existing scope '{existing}' of the same volume"
+            ),
+            Self::IdentityMismatch {
+                volume_id,
+                checked,
+                matched,
+            } => write!(
+                f,
+                "volume {volume_id} does not match its stored index ({matched} of {checked} sampled files match)"
+            ),
+            Self::VolumeNotFound(id) => write!(f, "volume {id} is not known"),
+            Self::VolumeOffline(id) => write!(f, "volume {id} is not connected"),
+            Self::RootNotInVolume { root_id, volume_id } => {
+                write!(f, "root {root_id} does not belong to volume {volume_id}")
+            }
         }
     }
 }

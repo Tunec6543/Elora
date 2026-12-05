@@ -1,8 +1,8 @@
 //! Scan of a root into the index, incremental from the second run on.
 //!
 //! Design:
-//! - A pool of worker threads lists directories with `std::fs::read_dir`.
-//!   On Windows the listing already carries size and timestamps, so no extra
+//! - A pool of worker threads lists directories through [`Fs::read_dir`]
+//!   (the real filesystem, or a fake in tests). On Windows the listing already carries size and timestamps, so no extra
 //!   `stat` call per file is needed.
 //! - Each worker sends one `Listing` per directory over a bounded channel
 //!   (backpressure keeps memory flat) and only then queues the subdirectories,
@@ -28,14 +28,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{OptionalExtension, Statement};
 
 use crate::category::FileCategory;
-use crate::index::{Index, from_sql_integer, to_sql_integer, unix_now};
+use crate::fs::{FileKind, Fs};
+use crate::index::{Index, RootInfo, SampleCheck, from_sql_integer, to_sql_integer, unix_now};
 use crate::progress::{CancelToken, ProgressSink};
+use crate::volume::VolumeId;
+use crate::volume::registry::VolumeLease;
+use crate::volume::scope::{normalize_scope, scope_to_path, scopes_equal, scopes_overlap};
 use crate::{Error, Result};
 
 /// Directory listings buffered between the workers and the SQLite writer.
@@ -84,6 +88,7 @@ pub const MAX_SKIPPED_PATHS: usize = 50;
 pub struct ScanSummary {
     pub scan_id: i64,
     pub root_id: i64,
+    pub volume_id: VolumeId,
     /// `true` when this was the first scan of the root (baseline, no changes recorded).
     pub first_scan: bool,
     /// Files in the index after the scan. Unreadable directories keep their stored files.
@@ -132,6 +137,7 @@ struct Queue {
 }
 
 struct Shared {
+    fs: Arc<dyn Fs>,
     queue: Mutex<Queue>,
     wake: Condvar,
     abort: AtomicBool,
@@ -196,6 +202,10 @@ struct Writer<'a> {
     /// Directory token -> index in `dirs`, until that directory's listing arrives.
     awaiting_listing: HashMap<u64, usize>,
     summary: ScanSummary,
+    /// Absolute location of the scan root while this scan runs.
+    base: PathBuf,
+    /// The scope of the root inside the volume ('/'-separated, may be empty).
+    scope: String,
     baseline: bool,
     processed: u64,
     interval: u64,
@@ -240,6 +250,20 @@ impl Writer<'_> {
         Ok(children)
     }
 
+    /// Volume-relative, '/'-separated form of an absolute path under the scan root.
+    fn relative_path(&self, path: &Path) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.scope.is_empty() {
+            parts.push(self.scope.clone());
+        }
+        for component in path.strip_prefix(&self.base).unwrap_or(path).components() {
+            if let std::path::Component::Normal(name) = component {
+                parts.push(name.to_string_lossy().into_owned());
+            }
+        }
+        parts.join("/")
+    }
+
     fn record_change(
         &mut self,
         kind: ChangeKind,
@@ -252,7 +276,7 @@ impl Writer<'_> {
         self.insert_change.execute(rusqlite::params![
             self.summary.scan_id,
             kind.as_str(),
-            path.to_string_lossy(),
+            self.relative_path(path),
             is_dir,
             to_sql(old_size)?,
             to_sql(new_size)?
@@ -472,30 +496,56 @@ impl Writer<'_> {
 }
 
 impl Index {
-    /// Scans `root` and brings its rows up to date.
+    /// Scans `scope` of the leased volume and brings its rows up to date.
     ///
-    /// The first scan of a root is the baseline; later scans update rows in place
-    /// and record `changes`. Call this on the thread that owns the index; it
-    /// blocks until done. On cancellation or failure the previous index of this
-    /// root (and its change history) is unchanged.
+    /// `scope` is relative to the volume root (empty = the whole volume) and must
+    /// not overlap another scope of the same volume. The first scan of a scope is
+    /// the baseline; later scans update rows in place and record `changes`.
+    ///
+    /// Before diffing against stored rows, a sample of the stored files is checked
+    /// against the mounted volume; if it does not match, `Error::IdentityMismatch`
+    /// is returned and nothing is changed (see `VolumeRegistry::resolve_mismatch`).
+    ///
+    /// Call this on the thread that owns the index; it blocks until done. On
+    /// cancellation or failure the previous index (and its change history) is unchanged.
     pub fn scan(
         &mut self,
-        root: &Path,
+        lease: &VolumeLease,
+        scope: &Path,
         options: &ScanOptions,
         progress: &dyn ProgressSink<ScanProgress>,
         cancel: &CancelToken,
     ) -> Result<ScanSummary> {
         cancel.check()?;
-        let metadata = std::fs::symlink_metadata(root).map_err(|error| Error::io(root, error))?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        let requested = normalize_scope(scope)?;
+        self.volume(lease.volume_id)?
+            .ok_or(Error::VolumeNotFound(lease.volume_id.0))?;
+        let existing = self.find_scope(lease.volume_id, &requested)?;
+        // Keep the stored spelling of a scope that already exists (case may differ on Windows).
+        let scope_key = existing.as_ref().map_or(requested, |root| root.scope.clone());
+
+        let root = lease.absolute(&scope_to_path(&scope_key));
+        let metadata = self.fs().symlink_metadata(&root).map_err(|error| Error::io(&root, error))?;
+        if metadata.kind != FileKind::Dir {
             return Err(Error::io(
-                root,
+                &root,
                 io::Error::new(io::ErrorKind::InvalidInput, "scan root must be a directory"),
             ));
         }
 
-        let (root_id, scan_id) = self.begin_scan(root)?;
-        match self.run_scan(root, root_id, scan_id, options, progress, cancel) {
+        // Is this the volume that was indexed? Stats a few files; takes no write lock.
+        if let SampleCheck::Mismatch { checked, matched } =
+            self.verify_volume_sample(lease.volume_id, &lease.mount_point)?
+        {
+            return Err(Error::IdentityMismatch {
+                volume_id: lease.volume_id.0,
+                checked,
+                matched,
+            });
+        }
+
+        let (root_id, scan_id) = self.begin_scan(lease.volume_id, &scope_key)?;
+        match self.run_scan(&root, &scope_key, lease.volume_id, root_id, scan_id, options, progress, cancel) {
             Ok(summary) => Ok(summary),
             Err(error) => {
                 let status = if matches!(error, Error::Cancelled) {
@@ -513,8 +563,23 @@ impl Index {
         }
     }
 
-    fn begin_scan(&mut self, root: &Path) -> Result<(i64, i64)> {
-        let path = root.to_string_lossy().into_owned();
+    /// The existing root with this scope, or an error if the scope overlaps another one.
+    fn find_scope(&self, volume_id: VolumeId, scope: &str) -> Result<Option<RootInfo>> {
+        for root in self.roots_of_volume(volume_id)? {
+            if scopes_equal(&root.scope, scope) {
+                return Ok(Some(root));
+            }
+            if scopes_overlap(&root.scope, scope) {
+                return Err(Error::OverlappingScope {
+                    existing: root.scope,
+                    requested: scope.to_string(),
+                });
+            }
+        }
+        Ok(None)
+    }
+
+    fn begin_scan(&mut self, volume_id: VolumeId, scope: &str) -> Result<(i64, i64)> {
         let transaction = self.connection_mut().transaction()?;
         // A previous process may have died mid-scan.
         transaction.execute(
@@ -522,11 +587,14 @@ impl Index {
             [unix_now()],
         )?;
         transaction.execute(
-            "INSERT OR IGNORE INTO roots (path, added_at) VALUES (?1, ?2)",
-            rusqlite::params![path, unix_now()],
+            "INSERT OR IGNORE INTO roots (volume_id, relative_path, added_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![volume_id.0, scope, unix_now()],
         )?;
-        let root_id: i64 =
-            transaction.query_row("SELECT id FROM roots WHERE path = ?1", [&path], |row| row.get(0))?;
+        let root_id: i64 = transaction.query_row(
+            "SELECT id FROM roots WHERE volume_id = ?1 AND relative_path = ?2",
+            rusqlite::params![volume_id.0, scope],
+            |row| row.get(0),
+        )?;
         transaction.execute(
             "INSERT INTO scans (root_id, started_at) VALUES (?1, ?2)",
             rusqlite::params![root_id, unix_now()],
@@ -536,9 +604,12 @@ impl Index {
         Ok((root_id, scan_id))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_scan(
         &mut self,
         root: &Path,
+        scope: &str,
+        volume_id: VolumeId,
         root_id: i64,
         scan_id: i64,
         options: &ScanOptions,
@@ -550,6 +621,7 @@ impl Index {
         } else {
             options.threads
         };
+        let fs = Arc::clone(self.fs());
 
         // Dropping the transaction on any early return rolls everything back.
         let transaction = self.connection_mut().transaction()?;
@@ -572,7 +644,7 @@ impl Index {
                 transaction.execute(
                     "INSERT INTO entries (root_id, parent_id, name, is_dir, last_seen_scan)
                      VALUES (?1, NULL, ?2, 1, ?3)",
-                    rusqlite::params![root_id, root.to_string_lossy(), scan_id],
+                    rusqlite::params![root_id, scope, scan_id],
                 )?;
                 (transaction.last_insert_rowid(), None)
             }
@@ -610,6 +682,7 @@ impl Index {
             summary: ScanSummary {
                 scan_id,
                 root_id,
+                volume_id,
                 first_scan: baseline,
                 files: 0,
                 dirs: 1,
@@ -619,12 +692,15 @@ impl Index {
                 skipped_paths: Vec::new(),
                 changes: ChangeCounts::default(),
             },
+            base: root.to_path_buf(),
+            scope: scope.to_string(),
             baseline,
             processed: 0,
             interval: options.progress_interval.max(1),
         };
 
         let shared = Shared {
+            fs,
             queue: Mutex::new(Queue {
                 dirs: vec![(0, root.to_path_buf())],
                 pending: 1,
@@ -701,6 +777,11 @@ impl Index {
                 scan_id
             ],
         )?;
+        transaction.execute(
+            "UPDATE volumes SET index_generation = index_generation + 1, last_scan_id = ?1,
+                 last_scanned_at = ?2 WHERE id = ?3",
+            rusqlite::params![scan_id, unix_now(), volume_id.0],
+        )?;
         transaction.commit()?;
         progress.report(snapshot(&summary));
         Ok(summary)
@@ -755,7 +836,7 @@ fn worker(shared: &Shared, sender: &SyncSender<Listing>, cancel: &CancelToken) {
 
 fn read_directory(token: u64, path: PathBuf, shared: &Shared) -> (Listing, Vec<(u64, PathBuf)>) {
     let mut subdirectories = Vec::new();
-    let entries = match std::fs::read_dir(&path) {
+    let entries = match shared.fs.read_dir(&path) {
         Ok(entries) => entries,
         Err(error) => {
             let listing = Listing {
@@ -776,33 +857,34 @@ fn read_directory(token: u64, path: PathBuf, shared: &Shared) -> (Listing, Vec<(
             entry_errors += 1;
             continue;
         };
-        let Ok(file_type) = entry.file_type() else {
+        let Ok(kind) = entry.file_type() else {
             entry_errors += 1;
             continue;
         };
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            if is_directory_reparse_point(&entry) {
-                continue;
+        match kind {
+            FileKind::Symlink | FileKind::Other => {}
+            FileKind::Dir => {
+                if entry.is_reparse_point() {
+                    continue;
+                }
+                let child_token = shared.next_token.fetch_add(1, Ordering::Relaxed);
+                subdirectories.push((child_token, entry.path().to_path_buf()));
+                children.push(Child {
+                    name: entry.name().to_os_string(),
+                    kind: ChildKind::Dir { token: child_token },
+                });
             }
-            let child_token = shared.next_token.fetch_add(1, Ordering::Relaxed);
-            subdirectories.push((child_token, entry.path()));
-            children.push(Child {
-                name: entry.file_name(),
-                kind: ChildKind::Dir { token: child_token },
-            });
-        } else if file_type.is_file() {
-            // On Windows this uses data from the directory listing (no extra syscall).
-            let meta = entry.metadata().ok().map(|metadata| FileMeta {
-                size: metadata.len(),
-                modified: metadata.modified().ok().map(unix_seconds),
-            });
-            children.push(Child {
-                name: entry.file_name(),
-                kind: ChildKind::File(meta),
-            });
+            FileKind::File => {
+                // On Windows this uses data from the directory listing (no extra syscall).
+                let meta = entry.metadata().ok().map(|metadata| FileMeta {
+                    size: metadata.len,
+                    modified: metadata.modified.map(unix_seconds),
+                });
+                children.push(Child {
+                    name: entry.name().to_os_string(),
+                    kind: ChildKind::File(meta),
+                });
+            }
         }
     }
     let listing = Listing {
@@ -815,21 +897,7 @@ fn read_directory(token: u64, path: PathBuf, shared: &Shared) -> (Listing, Vec<(
     (listing, subdirectories)
 }
 
-#[cfg(windows)]
-fn is_directory_reparse_point(entry: &std::fs::DirEntry) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    entry
-        .metadata()
-        .is_ok_and(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-}
-
-#[cfg(not(windows))]
-fn is_directory_reparse_point(_entry: &std::fs::DirEntry) -> bool {
-    false
-}
-
-fn unix_seconds(time: SystemTime) -> i64 {
+pub(crate) fn unix_seconds(time: SystemTime) -> i64 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(elapsed) => i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
         Err(before) => -i64::try_from(before.duration().as_secs()).unwrap_or(i64::MAX),
@@ -868,8 +936,32 @@ mod tests {
         }
     }
 
+    /// Scans a directory as if it were a whole volume mounted there.
+    trait ScanDir {
+        fn scan_dir(
+            &mut self,
+            dir: &Path,
+            options: &ScanOptions,
+            progress: &dyn ProgressSink<ScanProgress>,
+            cancel: &CancelToken,
+        ) -> Result<ScanSummary>;
+    }
+
+    impl ScanDir for Index {
+        fn scan_dir(
+            &mut self,
+            dir: &Path,
+            options: &ScanOptions,
+            progress: &dyn ProgressSink<ScanProgress>,
+            cancel: &CancelToken,
+        ) -> Result<ScanSummary> {
+            let lease = crate::testutil::test_lease(self, dir);
+            self.scan(&lease, Path::new(""), options, progress, cancel)
+        }
+    }
+
     fn scan(index: &mut Index, root: &Path) -> Result<ScanSummary> {
-        index.scan(root, &ScanOptions::default(), &NoProgress, &CancelToken::new())
+        index.scan_dir(root, &ScanOptions::default(), &NoProgress, &CancelToken::new())
     }
 
     fn count(index: &Index, sql: &str) -> i64 {
@@ -970,9 +1062,9 @@ mod tests {
 
         let largest = index.largest_files(summary.root_id, 2).unwrap();
         assert_eq!(largest.len(), 2);
-        assert_eq!(largest[0].path, tree.0.join("photo.PNG"));
+        assert_eq!(largest[0].path, PathBuf::from("photo.PNG"));
         assert_eq!(largest[0].bytes, 20);
-        assert_eq!(largest[1].path, tree.0.join("projects").join("app.rs"));
+        assert_eq!(largest[1].path, Path::new("projects").join("app.rs"));
         assert_eq!(largest[1].bytes, 10);
     }
 
@@ -1001,7 +1093,7 @@ mod tests {
         let mut index = Index::open_in_memory().unwrap();
         let cancel = CancelToken::new();
         cancel.cancel();
-        let result = index.scan(&tree.0, &ScanOptions::default(), &NoProgress, &cancel);
+        let result = index.scan_dir(&tree.0, &ScanOptions::default(), &NoProgress, &cancel);
         assert!(matches!(result, Err(Error::Cancelled)));
         assert_eq!(count(&index, "SELECT COUNT(*) FROM entries"), 0);
         assert_eq!(count(&index, "SELECT COUNT(*) FROM scans"), 0);
@@ -1023,7 +1115,7 @@ mod tests {
             threads: 1,
             progress_interval: 1,
         };
-        let result = index.scan(&tree.0, &options, &sink, &cancel);
+        let result = index.scan_dir(&tree.0, &options, &sink, &cancel);
         assert!(matches!(result, Err(Error::Cancelled)));
 
         // The old index is intact: still 5 files, none of the bulk files.
@@ -1047,7 +1139,7 @@ mod tests {
             threads: 2,
             progress_interval: 1,
         };
-        let summary = index.scan(&tree.0, &options, &sink, &CancelToken::new()).unwrap();
+        let summary = index.scan_dir(&tree.0, &options, &sink, &CancelToken::new()).unwrap();
 
         let reports = reports.lock().unwrap();
         assert!(reports.len() > 1);
@@ -1068,8 +1160,8 @@ mod tests {
         let mut parallel = Index::open_in_memory().unwrap();
         let one = ScanOptions { threads: 1, ..ScanOptions::default() };
         let many = ScanOptions { threads: 4, ..ScanOptions::default() };
-        let a = serial.scan(&tree.0, &one, &NoProgress, &CancelToken::new()).unwrap();
-        let b = parallel.scan(&tree.0, &many, &NoProgress, &CancelToken::new()).unwrap();
+        let a = serial.scan_dir(&tree.0, &one, &NoProgress, &CancelToken::new()).unwrap();
+        let b = parallel.scan_dir(&tree.0, &many, &NoProgress, &CancelToken::new()).unwrap();
         assert_eq!((a.files, a.dirs, a.total_bytes), (b.files, b.dirs, b.total_bytes));
     }
 
@@ -1088,7 +1180,10 @@ mod tests {
         let mut index = Index::open_in_memory().unwrap();
         index
             .connection()
-            .execute("INSERT INTO roots (path, added_at) VALUES ('X:\\', 0)", [])
+            .execute_batch(
+                "INSERT INTO volumes (id, confidence, first_seen_at, last_seen_at) VALUES (1, 'weak', 0, 0);
+                 INSERT INTO roots (volume_id, relative_path, added_at) VALUES (1, 'x', 0);",
+            )
             .unwrap();
         index
             .connection()
@@ -1154,7 +1249,7 @@ mod tests {
         for threads in [1, 2, 3, 8] {
             let mut index = Index::open_in_memory().unwrap();
             let options = ScanOptions { threads, ..ScanOptions::default() };
-            let summary = index.scan(&tree.0, &options, &NoProgress, &CancelToken::new()).unwrap();
+            let summary = index.scan_dir(&tree.0, &options, &NoProgress, &CancelToken::new()).unwrap();
             assert_eq!(summary.files, 121, "threads={threads}");
             assert_eq!(summary.dirs, 1 + 30 + 1 + 60, "threads={threads}");
             assert_eq!(summary.total_bytes, 11 + 60 * 3, "threads={threads}");
@@ -1173,7 +1268,7 @@ mod tests {
         for round in 0..30 {
             let mut index = Index::open_in_memory().unwrap();
             let options = ScanOptions { threads: 6, ..ScanOptions::default() };
-            let summary = index.scan(&tree.0, &options, &NoProgress, &CancelToken::new()).unwrap();
+            let summary = index.scan_dir(&tree.0, &options, &NoProgress, &CancelToken::new()).unwrap();
             assert_eq!(summary.files, 200, "round {round}");
             assert_eq!(summary.total_bytes, 600, "round {round}");
         }
@@ -1190,7 +1285,7 @@ mod tests {
         let trigger = cancel.clone();
         let sink = move |_: ScanProgress| trigger.cancel();
         let options = ScanOptions { threads: 4, progress_interval: 10 };
-        let result = index.scan(&tree.0, &options, &sink, &cancel);
+        let result = index.scan_dir(&tree.0, &options, &sink, &cancel);
         assert!(matches!(result, Err(Error::Cancelled)));
         assert_eq!(count(&index, "SELECT COUNT(*) FROM entries"), 0);
     }
@@ -1406,7 +1501,7 @@ mod tests {
         let sink = move |_: ScanProgress| trigger.cancel();
         let options = ScanOptions { threads: 1, progress_interval: 1 };
         assert!(matches!(
-            index.scan(&tree.0, &options, &sink, &cancel),
+            index.scan_dir(&tree.0, &options, &sink, &cancel),
             Err(Error::Cancelled)
         ));
 
@@ -1430,8 +1525,8 @@ mod tests {
         let mut parallel = Index::open_in_memory().unwrap();
         let one = ScanOptions { threads: 1, ..ScanOptions::default() };
         let many = ScanOptions { threads: 6, ..ScanOptions::default() };
-        serial.scan(&tree.0, &one, &NoProgress, &CancelToken::new()).unwrap();
-        parallel.scan(&tree.0, &many, &NoProgress, &CancelToken::new()).unwrap();
+        serial.scan_dir(&tree.0, &one, &NoProgress, &CancelToken::new()).unwrap();
+        parallel.scan_dir(&tree.0, &many, &NoProgress, &CancelToken::new()).unwrap();
 
         for number in 0..80 {
             match number % 4 {
@@ -1441,8 +1536,8 @@ mod tests {
                 _ => {}
             }
         }
-        let a = serial.scan(&tree.0, &one, &NoProgress, &CancelToken::new()).unwrap();
-        let b = parallel.scan(&tree.0, &many, &NoProgress, &CancelToken::new()).unwrap();
+        let a = serial.scan_dir(&tree.0, &one, &NoProgress, &CancelToken::new()).unwrap();
+        let b = parallel.scan_dir(&tree.0, &many, &NoProgress, &CancelToken::new()).unwrap();
         assert_eq!(a.changes, b.changes);
         assert_eq!((a.files, a.dirs, a.total_bytes), (b.files, b.dirs, b.total_bytes));
         assert_eq!(changes(&serial, &a), changes(&parallel, &b));

@@ -5,12 +5,18 @@
 //! stopped through [`progress::CancelToken`].
 
 pub mod category;
+pub mod device_error;
 pub mod duplicates;
 pub mod error;
 pub mod format;
+pub mod fs;
 pub mod index;
 pub mod progress;
 pub mod scan;
+pub mod volume;
 pub mod volumes;
 
 pub use error::{Error, Result};
+
+#[cfg(test)]
+mod testutil;

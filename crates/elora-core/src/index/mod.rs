@@ -10,19 +10,26 @@
 
 mod migrations;
 pub(crate) mod queries;
+mod sample;
+mod volumes;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use rusqlite::Connection;
 
+use crate::fs::{Fs, RealFs};
 use crate::{Error, Result};
 
 pub use migrations::LATEST_VERSION;
 pub use queries::{Change, ChangeKind, LargeFile};
+pub use sample::{SAMPLE_SIZE, SampleCheck};
+pub use volumes::{RootInfo, VolumeSample};
 
 #[derive(Debug)]
 pub struct Index {
     connection: Connection,
+    fs: Arc<dyn Fs>,
 }
 
 impl Index {
@@ -54,7 +61,10 @@ impl Index {
             connection.pragma_update(None, "synchronous", "NORMAL")?;
         }
         migrations::migrate(&mut connection)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            fs: Arc::new(RealFs),
+        })
     }
 
     pub fn schema_version(&self) -> Result<u32> {
@@ -69,6 +79,17 @@ impl Index {
 
     pub(crate) fn connection_mut(&mut self) -> &mut Connection {
         &mut self.connection
+    }
+
+    /// The filesystem the scanner, the duplicate finder and the sample check read.
+    pub(crate) fn fs(&self) -> &Arc<dyn Fs> {
+        &self.fs
+    }
+
+    /// Replaces the filesystem access (the default is the real filesystem).
+    /// For tests and tooling that simulate devices.
+    pub fn set_fs(&mut self, fs: Arc<dyn Fs>) {
+        self.fs = fs;
     }
 }
 
@@ -92,7 +113,7 @@ pub fn from_sql_integer(value: i64) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::migrations::{migrate_with, current_version};
+    use super::migrations::{MIGRATIONS, Migration, current_version, migrate_with};
     use super::*;
     use std::path::PathBuf;
 
@@ -135,10 +156,25 @@ mod tests {
             .collect()
     }
 
-    fn add_root(index: &Index, path: &str) -> i64 {
+    fn add_volume(index: &Index, id: i64) {
         index
             .connection()
-            .execute("INSERT INTO roots (path, added_at) VALUES (?1, 0)", [path])
+            .execute(
+                "INSERT OR IGNORE INTO volumes (id, confidence, first_seen_at, last_seen_at) VALUES (?1, 'weak', 0, 0)",
+                [id],
+            )
+            .unwrap();
+    }
+
+    /// A root (scan scope) inside volume 1, which is created on demand.
+    fn add_root(index: &Index, scope: &str) -> i64 {
+        add_volume(index, 1);
+        index
+            .connection()
+            .execute(
+                "INSERT INTO roots (volume_id, relative_path, added_at) VALUES (1, ?1, 0)",
+                [scope],
+            )
             .unwrap();
         index.connection().last_insert_rowid()
     }
@@ -157,7 +193,7 @@ mod tests {
         assert_eq!(index.schema_version().unwrap(), LATEST_VERSION);
         assert_eq!(
             table_names(&index),
-            ["changes", "entries", "roots", "scans", "volume_samples"]
+            ["changes", "entries", "roots", "scans", "volume_samples", "volumes"]
         );
     }
 
@@ -206,8 +242,8 @@ mod tests {
     fn a_failing_migration_rolls_back_and_keeps_the_previous_version() {
         let mut connection = Connection::open_in_memory().unwrap();
         let migrations = [
-            "CREATE TABLE a (id INTEGER PRIMARY KEY);",
-            "CREATE TABLE b (id INTEGER PRIMARY KEY); THIS IS NOT SQL;",
+            Migration::new("CREATE TABLE a (id INTEGER PRIMARY KEY);"),
+            Migration::new("CREATE TABLE b (id INTEGER PRIMARY KEY); THIS IS NOT SQL;"),
         ];
         assert!(migrate_with(&mut connection, &migrations).is_err());
         assert_eq!(current_version(&connection).unwrap(), 1);
@@ -220,10 +256,13 @@ mod tests {
     #[test]
     fn migrations_apply_only_the_missing_steps() {
         let mut connection = Connection::open_in_memory().unwrap();
-        migrate_with(&mut connection, &["CREATE TABLE a (id INTEGER);"]).unwrap();
+        migrate_with(&mut connection, &[Migration::new("CREATE TABLE a (id INTEGER);")]).unwrap();
         migrate_with(
             &mut connection,
-            &["CREATE TABLE a (id INTEGER);", "CREATE TABLE b (id INTEGER);"],
+            &[
+                Migration::new("CREATE TABLE a (id INTEGER);"),
+                Migration::new("CREATE TABLE b (id INTEGER);"),
+            ],
         )
         .unwrap();
         assert_eq!(current_version(&connection).unwrap(), 2);
@@ -277,11 +316,11 @@ mod tests {
     #[test]
     fn names_are_unique_within_a_directory_and_roots_have_one_top_row() {
         let index = Index::open_in_memory().unwrap();
-        let root = add_root(&index, "C:\\");
-        let top = add_entry(&index, root, None, "C:\\", true, 0).unwrap();
+        let root = add_root(&index, "");
+        let top = add_entry(&index, root, None, "", true, 0).unwrap();
         add_entry(&index, root, Some(top), "same", false, 1).unwrap();
         assert!(add_entry(&index, root, Some(top), "same", false, 2).is_err());
-        assert!(add_entry(&index, root, None, "C:\\", true, 0).is_err());
+        assert!(add_entry(&index, root, None, "", true, 0).is_err());
     }
 
     #[test]
@@ -299,7 +338,7 @@ mod tests {
         assert!(
             index
                 .connection()
-                .execute("INSERT INTO volume_samples (captured_at, mount_point, total_bytes, available_bytes) VALUES (0, 'C:', 1, -1)", [])
+                .execute("INSERT INTO volume_samples (volume_id, captured_at, total_bytes, available_bytes) VALUES (1, 0, 1, -1)", [])
                 .is_err()
         );
     }
@@ -307,10 +346,11 @@ mod tests {
     #[test]
     fn strict_tables_reject_wrong_types() {
         let index = Index::open_in_memory().unwrap();
+        add_volume(&index, 1);
         assert!(
             index
                 .connection()
-                .execute("INSERT INTO roots (path, added_at) VALUES ('C:\\', 'not a number')", [])
+                .execute("INSERT INTO roots (volume_id, relative_path, added_at) VALUES (1, 'x', 'not a number')", [])
                 .is_err()
         );
     }
@@ -321,5 +361,136 @@ mod tests {
         assert!(to_sql_integer(u64::MAX).is_err());
         assert_eq!(from_sql_integer(7).unwrap(), 7);
         assert!(from_sql_integer(-1).is_err());
+    }
+
+    #[test]
+    fn scopes_are_unique_per_volume_but_may_repeat_across_volumes() {
+        let index = Index::open_in_memory().unwrap();
+        add_volume(&index, 1);
+        add_volume(&index, 2);
+        let insert = |volume: i64, scope: &str| {
+            index.connection().execute(
+                "INSERT INTO roots (volume_id, relative_path, added_at) VALUES (?1, ?2, 0)",
+                rusqlite::params![volume, scope],
+            )
+        };
+        insert(1, "Users").unwrap();
+        assert!(insert(1, "Users").is_err());
+        insert(2, "Users").unwrap();
+    }
+
+    #[test]
+    fn volume_constraints_reject_invalid_values() {
+        let index = Index::open_in_memory().unwrap();
+        let insert = |sql: &str| index.connection().execute(sql, []);
+        let base = "INSERT INTO volumes (strong_id, confidence, first_seen_at, last_seen_at";
+        insert(&format!("{base}) VALUES ('guid-1', 'strong', 0, 0)")).unwrap();
+        // the strong id is unique, but several volumes may have none
+        assert!(insert(&format!("{base}) VALUES ('guid-1', 'strong', 0, 0)")).is_err());
+        insert(&format!("{base}) VALUES (NULL, 'weak', 0, 0)")).unwrap();
+        insert(&format!("{base}) VALUES (NULL, 'weak', 0, 0)")).unwrap();
+        // closed value sets
+        assert!(insert(&format!("{base}) VALUES (NULL, 'certain', 0, 0)")).is_err());
+        assert!(insert(&format!("{base}, media) VALUES (NULL, 'weak', 0, 0, 'tape')")).is_err());
+        assert!(insert(&format!("{base}, scan_policy) VALUES (NULL, 'weak', 0, 0, 'always')")).is_err());
+        assert!(insert(&format!("{base}, index_generation) VALUES (NULL, 'weak', 0, 0, -1)")).is_err());
+    }
+
+    #[test]
+    fn deleting_a_volume_removes_its_roots_entries_and_samples() {
+        let index = Index::open_in_memory().unwrap();
+        let root = add_root(&index, "");
+        add_entry(&index, root, None, "", true, 0).unwrap();
+        index
+            .connection()
+            .execute(
+                "INSERT INTO volume_samples (volume_id, captured_at, total_bytes, available_bytes) VALUES (1, 0, 10, 5)",
+                [],
+            )
+            .unwrap();
+        index.connection().execute("DELETE FROM volumes WHERE id = 1", []).unwrap();
+        for table in ["roots", "entries", "volume_samples"] {
+            let count: i64 = index
+                .connection()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+    }
+
+    #[test]
+    fn migrating_a_v1_database_keeps_the_index_as_legacy_volumes() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate_with(&mut connection, &MIGRATIONS[..1]).unwrap();
+        assert_eq!(current_version(&connection).unwrap(), 1);
+
+        connection
+            .execute_batch(
+                r"
+            INSERT INTO roots (id, path, added_at) VALUES (1, 'C:\Users', 100), (2, '/mnt/usb/', 200);
+            INSERT INTO scans (id, root_id, started_at, status) VALUES (10, 1, 0, 'completed'), (20, 2, 0, 'completed');
+            INSERT INTO entries (id, root_id, parent_id, name, is_dir, size) VALUES
+                (1, 1, NULL, 'C:\Users', 1, 0), (2, 1, 1, 'kotla', 1, 0), (3, 1, 2, 'a.txt', 0, 5),
+                (4, 2, NULL, '/mnt/usb/', 1, 0), (5, 2, 4, 'b.bin', 0, 9);
+            INSERT INTO changes (scan_id, kind, path, is_dir, old_size, new_size) VALUES
+                (10, 'added', 'C:\Users\kotla\a.txt', 0, NULL, 5),
+                (10, 'removed', 'C:\Users', 1, 3, NULL),
+                (20, 'modified', '/mnt/usb/dir/b.bin', 0, 1, 9);
+            INSERT INTO volume_samples (captured_at, mount_point, total_bytes, available_bytes) VALUES (0, 'C:\', 10, 5);
+            ",
+            )
+            .unwrap();
+
+        migrate_with(&mut connection, MIGRATIONS).unwrap();
+
+        assert_eq!(current_version(&connection).unwrap(), LATEST_VERSION);
+        let keys_on: bool = connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0)).unwrap();
+        assert!(keys_on, "foreign keys must be restored after a rebuilding migration");
+
+        let one = |sql: &str| -> i64 { connection.query_row(sql, [], |row| row.get(0)).unwrap() };
+        let text = |sql: &str| -> String { connection.query_row(sql, [], |row| row.get(0)).unwrap() };
+        // nothing was lost by dropping the old roots table
+        assert_eq!(one("SELECT COUNT(*) FROM entries"), 5);
+        assert_eq!(one("SELECT COUNT(*) FROM scans"), 2);
+        assert_eq!(one("SELECT COUNT(*) FROM changes"), 3);
+        // each v1 root became a legacy, offline, never-scanned volume with the same id
+        assert_eq!(one("SELECT COUNT(*) FROM volumes WHERE confidence = 'legacy' AND online = 0 AND scan_policy = 'never'"), 2);
+        assert_eq!(text("SELECT last_mount_point FROM volumes WHERE id = 1"), r"C:\Users");
+        assert_eq!(text("SELECT last_mount_point FROM volumes WHERE id = 2"), "/mnt/usb/");
+        assert_eq!(one("SELECT COUNT(*) FROM roots WHERE volume_id = id AND relative_path = ''"), 2);
+        // root rows now store the scope; other rows keep their names
+        assert_eq!(text("SELECT name FROM entries WHERE id = 1"), "");
+        assert_eq!(text("SELECT name FROM entries WHERE id = 4"), "");
+        assert_eq!(text("SELECT name FROM entries WHERE id = 2"), "kotla");
+        // change paths became volume-relative with '/' separators
+        let mut paths: Vec<String> = connection
+            .prepare("SELECT path FROM changes ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(paths.remove(0), "kotla/a.txt");
+        assert_eq!(paths.remove(0), "");
+        assert_eq!(paths.remove(0), "dir/b.bin");
+        // volume_samples was rebuilt and is keyed by volume
+        assert_eq!(one("SELECT COUNT(*) FROM volume_samples"), 0);
+        assert_eq!(one("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    }
+
+    #[test]
+    fn a_migration_that_leaves_foreign_key_violations_is_rejected() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.pragma_update(None, "foreign_keys", true).unwrap();
+        let bad = [Migration::rebuilding(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY);
+             CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES p(id));
+             INSERT INTO c (id, p) VALUES (1, 99);",
+        )];
+        assert!(migrate_with(&mut connection, &bad).is_err());
+        assert_eq!(current_version(&connection).unwrap(), 0);
+        let keys_on: bool = connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0)).unwrap();
+        assert!(keys_on);
     }
 }

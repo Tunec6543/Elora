@@ -20,6 +20,7 @@ pub enum ChangeKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub kind: ChangeKind,
+    /// Relative to the volume root.
     pub path: PathBuf,
     pub is_dir: bool,
     pub old_size: Option<u64>,
@@ -28,6 +29,7 @@ pub struct Change {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LargeFile {
+    /// Relative to the volume root. Use `VolumeLease::absolute` to locate it while the volume is connected.
     pub path: PathBuf,
     pub bytes: u64,
 }
@@ -41,7 +43,9 @@ impl Index {
              ORDER BY size DESC, id LIMIT ?2",
         )?;
         let rows = statement
-            .query_map([root_id, limit], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+            .query_map([root_id, limit], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         rows.into_iter()
@@ -89,8 +93,8 @@ impl Index {
             .collect()
     }
 
-    /// Rebuilds the full path of an entry by walking up its parents.
-    /// The root row stores the full root path as its name.
+    /// Rebuilds the volume-relative path of an entry by walking up its parents.
+    /// The root row stores the scan scope as its name (empty for a whole volume).
     pub fn entry_path(&self, id: i64) -> Result<PathBuf> {
         let mut statement = self
             .connection()

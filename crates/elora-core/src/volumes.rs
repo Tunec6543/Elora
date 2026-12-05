@@ -14,6 +14,7 @@ pub struct Volume {
     pub total: u64,
     pub available: u64,
     pub removable: bool,
+    pub read_only: bool,
 }
 
 impl Volume {
@@ -33,7 +34,8 @@ impl Volume {
 
 /// Current state of all mounted volumes, as reported by the OS.
 pub fn load_volumes() -> Result<Vec<Volume>> {
-    let disks = Disks::new_with_refreshed_list().map_err(|error| Error::System(error.to_string()))?;
+    let disks =
+        Disks::new_with_refreshed_list().map_err(|error| Error::System(error.to_string()))?;
 
     Ok(disks
         .iter()
@@ -54,6 +56,7 @@ pub fn load_volumes() -> Result<Vec<Volume>> {
                 total: disk.total_space(),
                 available: disk.available_space(),
                 removable: disk.is_removable(),
+                read_only: disk.is_read_only(),
             }
         })
         .collect())
@@ -73,6 +76,7 @@ mod tests {
             total,
             available,
             removable: false,
+            read_only: false,
         }
     }
 
