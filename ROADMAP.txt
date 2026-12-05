@@ -1,0 +1,159 @@
+ELORA ROADMAP
+=============
+Last updated: 2026-12-05
+Guide for subsequent sessions. Read together with CLAUDE.md and the latest verification reports.
+Update this file when a step is closed.
+
+
+1. PROJECT
+----------
+Elora: modern file manager for analyzing, monitoring and managing disk space.
+Stack: Rust, Tauri, React, TypeScript, Tailwind CSS, SQLite.
+Core idea: a custom "Storage Data Analysis Engine" - algorithms, statistics and rules only,
+no neural networks, no cloud AI. Priorities: storage, balance, performance, privacy.
+Features: drive analysis, used-space visualization, large file and duplicate detection,
+classification, change history, secure cleanup.
+Repo: Cargo workspace, crate crates/elora-core (no UI dependencies).
+The old prototype (eloraPrototype) is reference only.
+
+
+2. WORKING RULES
+----------------
+- Work on one approved step at a time. Never start the next step without explicit approval.
+- After each step: run tests, review migration and API changes, report, stop and wait.
+- Report Linux and Windows test totals separately (the user runs Windows).
+- Deliver a ZIP with only modified and new files. Say which files must be deleted.
+- Do not modify unrelated files. Do not change closed steps (A1 must not be modified).
+- Preserve existing architectural decisions.
+- English only. Be concise.
+- Sandbox: Rust 1.97 from apt (cargo-1.97, rustc-1.97, rustdoc-1.97; symlink them to
+  cargo/rustc/rustdoc in a PATH dir). Use --locked. Clippy and rustfmt are not installed there.
+
+
+3. DONE
+-------
+Core workspace, SQLite index (WAL, user_version migrations, schema v1), parallel scanner with
+own walker, incremental rescan with changes history, duplicate finder (size, quick hash,
+file-id hard-link merge, full BLAKE3), skipped-file reporting.
+
+A1  Volume identity and schema. CLOSED. Must not be modified.
+    Migration 0002, VolumeRegistry with leases and epochs, identity matching, sample check,
+    volume-relative scopes. Linux 118 tests, Windows 115. Report: verify/A1_VERIFICATION.md.
+
+A4a Fs abstraction and fault-injecting fake. CLOSED.
+    Trait Fs (read_dir, symlink_metadata, open, file_id), RealFs, FakeFs (test-only, cfg(test)).
+    Linux 147 tests, Windows 144. Report: A4a_REPORT.md.
+    Five current_behavior_* tests in fs/scenarios.rs pin today's behavior; expected to be
+    rewritten in A2.
+
+A2 Step 1  Error classification. CLOSED.
+    Module device_error.rs. DeviceErrorClass: DeviceLost (definitive), Suspect (needs re-probe),
+    Permission, NotFound, Other. Code tables LINUX, UNIX_COMMON, WINDOWS.
+    Helpers: Error::device_error_class(), is_definitive_device_loss(), is_suspected_device_loss().
+    Linux 158 tests, Windows 155. Report: A2_STEP1_REPORT.md.
+    Key decisions: Linux EIO is Suspect; ESTALE and ENOTCONN are Suspect; Windows NOT_READY (21)
+    and IO_DEVICE (1117) are Suspect; definitive Windows codes 15, 20, 433, 1112, 1167, 1617.
+    Open: code 121 (Windows SEM_TIMEOUT, Suspect) was my addition - confirm against the plan.
+
+
+4. PHASE A - MULTI-VOLUME (mandatory before elora-engine)
+---------------------------------------------------------
+Goal: the core handles several devices (system SSD, HDD, USB, external, SD) correctly.
+Exit criteria: multi-volume and disconnect test suite green; the engine gets only a read-only
+handle plus the volume model (volume_id, media class, online, read_only, freshness).
+
+Decisions:
+- One shared SQLite database for all devices (volume_id keys inside it).
+- Scans are all-or-nothing: an interrupted scan keeps the previous index.
+- Phase A1-A4 must be finished before elora-engine starts.
+Order: A1, A4a, A2, A3, with A4b growing alongside.
+
+A2  Scan outcome semantics (needs A1 and A4a). IN PROGRESS: Step 1 done, Step 2 awaits approval.
+    DeviceLost handling with re-probe and timeout; new scan status "interrupted" with a reason;
+    StagingFull and IdentityChanged outcomes; lease re-validation before the stage is completed;
+    abandonable workers for hung I/O; volume marked offline.
+    Outcome: pulling a drive never leaves a completed partial index.
+    Steps 2 and later: see the approved A2 plan document (not in the repo zip; ask the user
+    to supply it if needed).
+
+A3  Staged scan and writer actor (needs A1 and A2). Design accepted in six parts:
+    1. One SQLite staging file per scan under <app data>/staging, never on the scanned volume.
+       stage_meta (completion marker), stage_dirs, stage_children, no indexes, no main-DB access.
+       No custom binary format, no bulk SQL optimization for now.
+    2. Staged listings are replayed through the existing diff writer.
+    3. A single IndexWriter actor owns the only write connection; everyone else uses read-only
+       WAL connections. Applies a stage in one short BEGIN IMMEDIATE transaction, bumps
+       volumes.index_generation, marks the scan completed, deletes the stage.
+    4. Per-volume job lock: one job per volume, different volumes scan concurrently; scan and
+       cleanup on one volume are mutually exclusive.
+    5. Staging directory with free-space preflight max(256 MB, 2x estimate), hard cap default
+       4 GB (configurable), startup cleanup, process lock file (single instance), stale running
+       scans marked failed at startup.
+    6. VolumeLease epoch plus volumes.index_generation validation; A1 fingerprint and sample
+       checks kept.
+    Constraints:
+    - First-scan free-space estimates are heuristic, not guaranteed capacity; monitor actual
+      staging size and handle StagingFull without modifying the existing index.
+    - Epoch (in-memory presence changes) and index_generation (persisted index changes) stay
+      separate safeguards with distinct jobs.
+    - Apply progress is exposed; cancellation (checked between directories) rolls back.
+    - Readers see the previous committed index until the new one is fully applied.
+    - Never probe a device inside the write transaction. Fingerprint re-probe with timeout
+      happens before the stage is completed.
+    - Index::scan stays as a synchronous wrapper for single-volume tests.
+    Outcome: UI and engine never block on a scan; several volumes scan concurrently.
+
+A4b Remaining tests (can trail A2 and A3):
+    - Multi-volume: independent diffs for identical relative paths, overlap rejection,
+      concurrent scans.
+    - Identity-matching table tests; migration test from schema v1.
+    - A3 tests: crash mid-apply, kill after complete stage, incomplete stage refused, tiny
+      filesystem for disk-full, epoch bump during scan, two volumes staged in parallel then
+      applied in order, reader sees old index until commit.
+    - Privileged OS tests: Windows VHD attach/detach, Linux loop device unmount mid-scan.
+    - Manual checklist with a real USB stick, SD card and external HDD.
+
+Known gap: no Windows tests for three Unix scenarios (symlinks not followed, unreadable
+directory counted and reported, unreadable directory keeps stored rows).
+
+
+5. LATER PHASES
+---------------
+B  elora-engine (after A)
+   Model keyed by volume_id; features; statistics (outliers, per-volume growth and
+   time-to-full forecast); rule pack; recommendations with evidence; scoring
+   reclaimable x confidence x (1 - risk). Duplicate actions: delete / hard-link / leave
+   (hard-link only within one volume), protected paths, which copy to keep.
+   Skip offline and read-only volumes, flag stale data.
+
+C  Secure cleanup executor
+   Dry-run plan, Recycle Bin by default, protected-path denylist, audit log, re-verify size
+   and mtime before deleting, no actions on offline or read-only volumes.
+
+D  Tauri shell
+   Commands, streamed progress via Channel, app data dir for the database. A real Windows
+   VolumeProbe must exist before first real multi-drive use.
+
+E  React + TypeScript + Tailwind UI
+   Per-volume overview, treemap, recommendations, change history, duplicates, device
+   connect/disconnect handling.
+
+
+6. FUTURE (not blocking phase B)
+--------------------------------
+- Real Windows VolumeProbe via windows-sys (volume GUID, bus type, read-only,
+  SEM_FAILCRITICALERRORS; unsafe confined to one module); Linux and macOS probes; OS
+  notifications as poll triggers with debounce.
+- Per-media I/O scheduler (NVMe and SSD up to CPU count, HDD and flash 1-2 threads, serialize
+  per physical disk, background priority, physical device vs volume model).
+- USN journal incremental scan for NTFS; low-concurrency walk for FAT/exFAT.
+- Persistent hash cache keyed by volume, file id, size, mtime; cross-volume duplicate search.
+- Size on disk (allocated), case-insensitive names, scan exclusions, persisted duplicate
+  results, SQLite insert tuning, directory watchers, partial baseline for huge drives.
+- Bulk set-based apply and plan-based apply only if a need is measured; database per volume
+  only if writer contention is measured.
+
+
+7. NEXT ACTION
+--------------
+Wait for the user's explicit approval of A2 Step 2. Do not start it before.
