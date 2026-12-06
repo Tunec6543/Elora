@@ -184,6 +184,18 @@ impl VolumeRegistry {
         Ok(events)
     }
 
+    /// Records that the device of a connected volume was lost (a scan returned `Error::DeviceLost`).
+    ///
+    /// The volume is marked offline right away, its epoch is bumped so existing leases go stale,
+    /// and a `Removed` event is returned. Does nothing (no events) if the volume is not connected.
+    /// The app or job layer calls this after receiving `Error::DeviceLost`; `Index::scan` never
+    /// touches the registry.
+    pub fn report_device_lost(&mut self, index: &Index, id: VolumeId) -> Result<Vec<VolumeEvent>> {
+        let mut events = Vec::new();
+        self.take_offline(index, id, &mut events)?;
+        Ok(events)
+    }
+
     /// A lease on a connected volume, or `None` if it is not connected.
     pub fn lease(&self, id: VolumeId) -> Option<VolumeLease> {
         let snapshot = self.online.get(&id)?;

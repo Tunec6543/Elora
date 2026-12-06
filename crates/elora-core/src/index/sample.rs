@@ -15,12 +15,22 @@ use std::path::Path;
 
 use super::queries::PathResolver;
 use super::Index;
+use crate::device_error::classify_io;
+use crate::device_watch::DeviceWatch;
 use crate::fs::FileKind;
 use crate::volume::VolumeId;
 use crate::Result;
 
 /// How many stored files are checked.
 pub const SAMPLE_SIZE: usize = 20;
+/// Result of a sample check that can also notice a lost device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sampled {
+    Check(SampleCheck),
+    /// The device is lost (decided by the `DeviceWatch`); nothing can be said about identity.
+    DeviceLost,
+}
+
 /// Below this many checked files a failure is not conclusive (a single changed file would decide it).
 const MIN_CONCLUSIVE: u32 = 3;
 
@@ -62,11 +72,41 @@ impl Index {
         self.verify_sample(&roots, mount_point)
     }
 
+    /// Like [`Index::verify_volume_sample`], but a lost device is reported as
+    /// [`Sampled::DeviceLost`] instead of looking like a different device. Used by `scan`.
+    pub(crate) fn verify_volume_sample_watched(
+        &self,
+        volume: VolumeId,
+        mount_point: &Path,
+        watch: &mut DeviceWatch,
+    ) -> Result<Sampled> {
+        let roots: Vec<i64> = self
+            .roots_of_volume(volume)?
+            .into_iter()
+            .map(|root| root.id)
+            .collect();
+        self.sample(&roots, mount_point, Some(watch))
+    }
+
     /// Checks indexed files of the given roots against `mount_point`.
     /// Reads the index and stats files; takes no write lock.
     pub fn verify_sample(&self, root_ids: &[i64], mount_point: &Path) -> Result<SampleCheck> {
+        match self.sample(root_ids, mount_point, None)? {
+            Sampled::Check(check) => Ok(check),
+            Sampled::DeviceLost => Err(crate::Error::System(
+                "sample check reported a lost device without a device watch".to_string(),
+            )),
+        }
+    }
+
+    fn sample(
+        &self,
+        root_ids: &[i64],
+        mount_point: &Path,
+        mut watch: Option<&mut DeviceWatch>,
+    ) -> Result<Sampled> {
         if root_ids.is_empty() {
-            return Ok(SampleCheck::NoSample);
+            return Ok(Sampled::Check(SampleCheck::NoSample));
         }
         let placeholders = vec!["?"; root_ids.len()].join(",");
         let count: i64 = self.connection().query_row(
@@ -75,7 +115,7 @@ impl Index {
             |row| row.get(0),
         )?;
         if count == 0 {
-            return Ok(SampleCheck::NoSample);
+            return Ok(Sampled::Check(SampleCheck::NoSample));
         }
         // Every `step`-th file by id: spread over the tree without sorting it.
         let step = (count / SAMPLE_SIZE as i64).max(1);
@@ -100,14 +140,22 @@ impl Index {
             let Some(parent) = parent else { continue };
             checked += 1;
             let path = mount_point.join(resolver.directory(parent)?).join(name);
-            let Ok(metadata) = self.fs().symlink_metadata(&path) else {
-                continue;
+            let metadata = match self.fs().symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    if let Some(watch) = watch.as_deref_mut() {
+                        if watch.observe(classify_io(&error), 1)? {
+                            return Ok(Sampled::DeviceLost);
+                        }
+                    }
+                    continue;
+                }
             };
             if metadata.kind == FileKind::File && i64::try_from(metadata.len).is_ok_and(|len| len == size) {
                 matched += 1;
             }
         }
-        Ok(SampleCheck::classify(checked, matched))
+        Ok(Sampled::Check(SampleCheck::classify(checked, matched)))
     }
 }
 

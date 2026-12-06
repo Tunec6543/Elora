@@ -170,20 +170,20 @@ mod tests {
         check(
             &LINUX,
             &[
-                (6, DeviceLost),    // ENXIO
-                (19, DeviceLost),   // ENODEV
-                (108, DeviceLost),  // ESHUTDOWN
-                (123, DeviceLost),  // ENOMEDIUM
-                (5, Suspect),       // EIO
-                (107, Suspect),     // ENOTCONN
-                (116, Suspect),     // ESTALE
-                (1, Permission),    // EPERM
-                (13, Permission),   // EACCES
-                (2, NotFound),      // ENOENT
-                (20, Other),        // ENOTDIR
-                (21, Other),        // EISDIR
-                (28, Other),        // ENOSPC
-                (30, Other),        // EROFS
+                (6, DeviceLost),   // ENXIO
+                (19, DeviceLost),  // ENODEV
+                (108, DeviceLost), // ESHUTDOWN
+                (123, DeviceLost), // ENOMEDIUM
+                (5, Suspect),      // EIO
+                (107, Suspect),    // ENOTCONN
+                (116, Suspect),    // ESTALE
+                (1, Permission),   // EPERM
+                (13, Permission),  // EACCES
+                (2, NotFound),     // ENOENT
+                (20, Other),       // ENOTDIR
+                (21, Other),       // EISDIR
+                (28, Other),       // ENOSPC
+                (30, Other),       // EROFS
                 (0, Other),
                 (-1, Other),
             ],
@@ -261,7 +261,12 @@ mod tests {
     #[test]
     fn the_lists_of_one_table_never_overlap() {
         for table in [LINUX, UNIX_COMMON, WINDOWS] {
-            let lists = [table.device_lost, table.suspect, table.permission, table.not_found];
+            let lists = [
+                table.device_lost,
+                table.suspect,
+                table.permission,
+                table.not_found,
+            ];
             for (i, a) in lists.iter().enumerate() {
                 for b in &lists[i + 1..] {
                     assert!(a.iter().all(|code| !b.contains(code)), "{table:?}");
@@ -283,8 +288,14 @@ mod tests {
     #[test]
     fn the_raw_code_wins_over_the_kind() {
         assert_eq!(WINDOWS.classify(&io::Error::from_raw_os_error(21)), Suspect);
-        assert_eq!(WINDOWS.classify(&io::Error::from_raw_os_error(1617)), DeviceLost);
-        assert_eq!(LINUX.classify(&io::Error::from_raw_os_error(19)), DeviceLost);
+        assert_eq!(
+            WINDOWS.classify(&io::Error::from_raw_os_error(1617)),
+            DeviceLost
+        );
+        assert_eq!(
+            LINUX.classify(&io::Error::from_raw_os_error(19)),
+            DeviceLost
+        );
     }
 
     #[test]

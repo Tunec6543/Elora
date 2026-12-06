@@ -8,6 +8,7 @@
 //! The database location is chosen by the application layer (for Tauri, the
 //! app data directory); the core does not guess paths.
 
+mod interrupt;
 mod migrations;
 pub(crate) mod queries;
 mod sample;
@@ -19,10 +20,12 @@ use std::sync::Arc;
 use rusqlite::Connection;
 
 use crate::fs::{Fs, RealFs};
+use crate::scan_workers::{AbandonLedger, abandon_cap};
 use crate::{Error, Result};
 
 pub use migrations::LATEST_VERSION;
 pub use queries::{Change, ChangeKind, LargeFile};
+pub(crate) use sample::Sampled;
 pub use sample::{SAMPLE_SIZE, SampleCheck};
 pub use volumes::{RootInfo, VolumeSample};
 
@@ -30,6 +33,8 @@ pub use volumes::{RootInfo, VolumeSample};
 pub struct Index {
     connection: Connection,
     fs: Arc<dyn Fs>,
+    /// Scan workers left behind in hung OS calls (see `scan_workers`).
+    abandoned: Arc<AbandonLedger>,
 }
 
 impl Index {
@@ -64,7 +69,25 @@ impl Index {
         Ok(Self {
             connection,
             fs: Arc::new(RealFs),
+            abandoned: AbandonLedger::new(abandon_cap()),
         })
+    }
+
+    /// Threads left behind by earlier scans that are still blocked in OS calls (stuck workers and
+    /// stuck probe threads). They are bounded by [`abandon_cap`]; scans that could exceed the limit
+    /// are refused until some of them exit.
+    pub fn abandoned_workers(&self) -> usize {
+        self.abandoned.live()
+    }
+
+    /// Lowers or raises the cap of abandoned workers (tests use small caps).
+    #[cfg(test)]
+    pub(crate) fn set_max_abandoned_workers(&self, cap: usize) {
+        self.abandoned.set_cap(cap);
+    }
+
+    pub(crate) fn abandon_ledger(&self) -> &Arc<AbandonLedger> {
+        &self.abandoned
     }
 
     pub fn schema_version(&self) -> Result<u32> {

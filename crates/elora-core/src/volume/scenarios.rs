@@ -151,6 +151,59 @@ fn the_first_refresh_registers_volumes_with_a_scan_policy_by_media_class() {
 }
 
 #[test]
+fn reporting_a_lost_device_takes_the_volume_offline_and_makes_its_leases_stale() {
+    let mut world = World::new();
+    let dir = TempDir::new("lost");
+    let id = world.connect(&dir);
+    let lease = world.lease(id);
+    assert!(world.registry.is_current(&lease));
+
+    let events = world.registry.report_device_lost(&world.index, id).unwrap();
+
+    assert_eq!(removals(&events), vec![id]);
+    assert_eq!(events.len(), 1);
+    assert!(
+        !world.registry.is_current(&lease),
+        "the epoch moved: the lease is stale"
+    );
+    assert!(world.registry.lease(id).is_none());
+    assert!(!world.index.volume(id).unwrap().unwrap().online);
+
+    // The OS still lists the stick, so the next refresh attaches it again (a new lease).
+    let events = world.refresh();
+    assert_eq!(arrivals(&events), vec![(id, false)]);
+    assert!(world.registry.is_current(&world.lease(id)));
+}
+
+#[test]
+fn reporting_a_lost_device_does_nothing_for_a_volume_that_is_not_connected() {
+    let mut world = World::new();
+    let dir = TempDir::new("lost-twice");
+    let id = world.connect(&dir);
+    world.registry.report_device_lost(&world.index, id).unwrap();
+    let epoch_lease_gone = world.registry.lease(id).is_none();
+    assert!(epoch_lease_gone);
+
+    assert!(
+        world
+            .registry
+            .report_device_lost(&world.index, id)
+            .unwrap()
+            .is_empty(),
+        "already offline"
+    );
+    assert!(
+        world
+            .registry
+            .report_device_lost(&world.index, VolumeId(9999))
+            .unwrap()
+            .is_empty(),
+        "unknown"
+    );
+    assert!(!world.index.volume(id).unwrap().unwrap().online);
+}
+
+#[test]
 fn a_volume_that_reappears_at_another_mount_point_keeps_its_id_and_its_index() {
     let mut world = World::new();
     let (first, second) = (TempDir::new("letter-e"), TempDir::new("letter-f"));
@@ -809,6 +862,7 @@ fn the_index_generation_counts_applied_scans_only() {
     let options = ScanOptions {
         threads: 1,
         progress_interval: 1,
+        ..ScanOptions::default()
     };
     assert!(matches!(
         world

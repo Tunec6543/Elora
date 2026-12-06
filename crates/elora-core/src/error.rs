@@ -45,6 +45,10 @@ pub enum Error {
         root_id: i64,
         volume_id: i64,
     },
+    /// The device of the volume was disconnected or lost.
+    DeviceLost {
+        volume_id: i64,
+    },
 }
 
 impl Error {
@@ -91,6 +95,12 @@ impl fmt::Display for Error {
             Self::VolumeOffline(id) => write!(f, "volume {id} is not connected"),
             Self::RootNotInVolume { root_id, volume_id } => {
                 write!(f, "root {root_id} does not belong to volume {volume_id}")
+            }
+            Self::DeviceLost { volume_id } => {
+                write!(
+                    f,
+                    "the device of volume {volume_id} was disconnected or lost"
+                )
             }
         }
     }
@@ -141,5 +151,13 @@ mod tests {
         let error = Error::from(io::Error::other("x"));
         assert!(error.source().is_some());
         assert!(Error::Cancelled.source().is_none());
+    }
+
+    #[test]
+    fn device_lost_names_the_volume_and_is_not_an_io_error() {
+        let error = Error::DeviceLost { volume_id: 4 };
+        assert!(error.to_string().contains("volume 4"));
+        assert_eq!(error.device_error_class(), None);
+        assert!(!error.is_definitive_device_loss() && !error.is_suspected_device_loss());
     }
 }

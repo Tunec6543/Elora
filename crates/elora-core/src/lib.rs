@@ -6,6 +6,7 @@
 
 pub mod category;
 pub mod device_error;
+pub mod device_watch;
 pub mod duplicates;
 pub mod error;
 pub mod format;
@@ -13,6 +14,8 @@ pub mod fs;
 pub mod index;
 pub mod progress;
 pub mod scan;
+pub mod scan_status;
+pub mod scan_workers;
 pub mod volume;
 pub mod volumes;
 

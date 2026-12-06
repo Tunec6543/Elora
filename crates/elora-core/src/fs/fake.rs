@@ -29,13 +29,27 @@ pub(crate) enum ErrorSpec {
     Raw(i32),
 }
 
+/// The code the fake returns for a lost device: the running OS's *definitive* device-loss code
+/// (Linux `ENODEV`, Windows `ERROR_DEVICE_REMOVED`), so the scanner classifies it the same way
+/// on both platforms.
+#[cfg(windows)]
+pub(crate) const DEVICE_GONE_CODE: i32 = 1617;
+#[cfg(not(windows))]
+pub(crate) const DEVICE_GONE_CODE: i32 = 19;
+
+/// The running OS's *suspect* device-loss code (Linux `EIO`, Windows `ERROR_IO_DEVICE`).
+#[cfg(windows)]
+pub(crate) const SUSPECT_CODE: i32 = 1117;
+#[cfg(not(windows))]
+pub(crate) const SUSPECT_CODE: i32 = 5;
+
 impl ErrorSpec {
-    /// Linux `ENODEV`.
-    pub(crate) const DEVICE_GONE: Self = Self::Raw(19);
+    /// Definitive device loss on the running OS (see [`DEVICE_GONE_CODE`]).
+    pub(crate) const DEVICE_GONE: Self = Self::Raw(DEVICE_GONE_CODE);
     /// Windows `ERROR_NOT_READY`.
     pub(crate) const NOT_READY: Self = Self::Raw(21);
-    /// Linux `EIO`.
-    pub(crate) const IO_ERROR: Self = Self::Raw(5);
+    /// Suspect device loss on the running OS (see [`SUSPECT_CODE`]).
+    pub(crate) const IO_ERROR: Self = Self::Raw(SUSPECT_CODE);
     pub(crate) const ACCESS_DENIED: Self = Self::Kind(io::ErrorKind::PermissionDenied);
     pub(crate) const NOT_FOUND: Self = Self::Kind(io::ErrorKind::NotFound);
 
@@ -800,8 +814,10 @@ mod tests {
         let mut open_file = fs.open(Path::new("/m/usb/a.txt")).unwrap();
 
         fs.disconnect(device);
-        let gone = |error: io::Error| error.raw_os_error() == Some(19);
-        assert!(gone(fs.symlink_metadata(Path::new("/m/usb/a.txt")).unwrap_err()));
+        let gone = |error: io::Error| error.raw_os_error() == Some(DEVICE_GONE_CODE);
+        assert!(gone(
+            fs.symlink_metadata(Path::new("/m/usb/a.txt")).unwrap_err()
+        ));
         assert!(gone(fs.read_dir(Path::new("/m/usb")).err().unwrap()));
         assert!(gone(fs.open(Path::new("/m/usb/a.txt")).err().unwrap()));
         assert!(gone(fs.file_id(Path::new("/m/usb/a.txt")).unwrap_err()));
@@ -822,7 +838,7 @@ mod tests {
         assert!(fs.symlink_metadata(Path::new("/m/usb/a")).is_ok()); // call 2
         for _ in 0..3 {
             let error = fs.symlink_metadata(Path::new("/m/usb/a")).unwrap_err();
-            assert_eq!(error.raw_os_error(), Some(5));
+            assert_eq!(error.raw_os_error(), Some(SUSPECT_CODE));
         }
         assert_eq!(fs.calls(), 5);
     }
@@ -914,7 +930,7 @@ mod tests {
 
         assert!(fs.symlink_metadata(Path::new("/m/usb/a")).is_ok());
         let error = fs.symlink_metadata(Path::new("/m/usb/a")).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(19));
+        assert_eq!(error.raw_os_error(), Some(DEVICE_GONE_CODE));
         assert!(fs.read_dir(Path::new("/m/usb")).is_err());
     }
 }

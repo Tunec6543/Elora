@@ -4,8 +4,9 @@
 //! Two kinds of test live here:
 //! - plain behaviour tests (equivalence with the real filesystem, hard links, unreadable
 //!   directories, remounts, a device that is replaced);
-//! - `current_behavior_*` tests that pin what the code does TODAY when a device is pulled
-//!   or hangs. They document gaps that phase A2 closes and are meant to be rewritten there.
+//! - tests for a device that is pulled during a scan or a sample check (A2 step 3), and
+//!   `current_behavior_*` tests that pin what the code does TODAY when a read hangs. The latter
+//!   document a gap that a later A2 step closes and is meant to be rewritten there.
 //!
 //! None of these tests depends on the operating system, so they run the same on Linux
 //! and on Windows.
@@ -370,85 +371,664 @@ fn a_volume_that_reappears_at_another_mount_point_is_rescanned_without_changes()
     assert_eq!((second.files, second.total_bytes), (first.files, first.total_bytes));
 }
 
-// ---- what happens TODAY when a device is pulled or hangs (phase A2 changes these) ----
+// ---- a device that is pulled during a scan or a sample check (A2 step 3) ----
+
+impl Rig {
+    /// Marks the volume as connected in the index, so that "taken offline" can be observed.
+    fn mark_online(&self) {
+        let lease = self.lease();
+        self.index
+            .connection()
+            .execute(
+                "UPDATE volumes SET online = 1 WHERE id = ?1",
+                [lease.volume_id.0],
+            )
+            .unwrap();
+    }
+
+    fn volume_online(&self) -> bool {
+        self.count("SELECT online FROM volumes") == 1
+    }
+
+    /// Status and interrupt reason of the most recent scan.
+    fn last_scan(&self) -> (String, Option<String>) {
+        self.index
+            .connection()
+            .query_row(
+                "SELECT status, interrupt_reason FROM scans ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// The parts of the index a failed scan must leave alone.
+    fn index_state(&self) -> (i64, i64, i64, i64) {
+        (
+            self.count("SELECT COUNT(*) FROM entries"),
+            self.count("SELECT COUNT(*) FROM changes"),
+            self.count("SELECT index_generation FROM volumes"),
+            self.count("SELECT COALESCE(last_scan_id, 0) FROM volumes"),
+        )
+    }
+}
+
+/// Six directories with two files each.
+fn put_six_directories(rig: &Rig) {
+    for directory in 0..6 {
+        rig.put_sized(&format!("d{directory}/a.bin"), 10);
+        rig.put_sized(&format!("d{directory}/b.bin"), 10);
+    }
+}
+
+fn lost_volume(error: Error) -> i64 {
+    match error {
+        Error::DeviceLost { volume_id } => volume_id,
+        other => panic!("expected DeviceLost, got {other:?}"),
+    }
+}
 
 #[test]
-fn current_behavior_a_device_gone_before_a_rescan_fails_early_with_an_io_error_and_changes_nothing() {
+fn a_device_gone_before_a_rescan_is_a_lost_device_and_changes_nothing() {
     let mut rig = Rig::new();
     put_numbered_files(&rig, 12);
     rig.scan().unwrap();
     let scans_before = rig.count("SELECT COUNT(*) FROM scans");
+    let state_before = rig.index_state();
 
     rig.fs.disconnect(rig.device);
     let error = rig.scan().unwrap_err();
 
-    match error {
-        Error::Io { source, .. } => assert_eq!(source.raw_os_error(), Some(19)),
-        other => panic!("expected an I/O error, got {other:?}"),
-    }
-    assert_eq!(rig.count("SELECT COUNT(*) FROM scans"), scans_before);
-    assert_eq!(rig.count("SELECT COUNT(*) FROM entries WHERE is_dir = 0"), 12);
+    assert_eq!(lost_volume(error), rig.lease().volume_id.0);
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM scans"),
+        scans_before,
+        "no scan row was created"
+    );
+    assert_eq!(rig.index_state(), state_before);
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM entries WHERE is_dir = 0"),
+        12
+    );
 }
 
 #[test]
-fn current_behavior_a_device_pulled_during_the_sample_check_is_reported_as_a_different_device() {
+fn a_device_pulled_during_the_sample_check_is_a_lost_device_not_a_different_one() {
     let mut rig = Rig::new();
     put_numbered_files(&rig, 12);
     rig.scan().unwrap();
+    let scans_before = rig.count("SELECT COUNT(*) FROM scans");
+    let state_before = rig.index_state();
 
     // The first `symlink_metadata` is the root check; the next ones are the sample check.
     rig.fs.inject(Rule::disconnect(rig.device).op(Op::Metadata).skip(1));
     let error = rig.scan().unwrap_err();
 
-    assert!(
-        matches!(error, Error::IdentityMismatch { matched: 0, .. }),
-        "today a lost device looks like a replaced one: {error:?}"
+    assert_eq!(lost_volume(error), rig.lease().volume_id.0);
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM scans"),
+        scans_before,
+        "no scan row before the scan starts"
     );
+    assert_eq!(rig.index_state(), state_before);
 }
 
 #[test]
-fn current_behavior_a_device_pulled_during_the_first_scan_leaves_a_completed_partial_index() {
+fn a_device_pulled_during_the_first_scan_interrupts_it_and_leaves_no_index() {
     let mut rig = Rig::new();
-    for directory in 0..6 {
-        rig.put_sized(&format!("d{directory}/a.bin"), 10);
-        rig.put_sized(&format!("d{directory}/b.bin"), 10);
-    }
+    put_six_directories(&rig);
+    rig.mark_online();
     // One worker, so the order of calls is fixed: root check (1), root listing (2..8),
     // then one directory at a time (3 calls each). Pull the device inside the second directory.
     rig.fs.inject(Rule::disconnect(rig.device).from_call(13));
 
-    let summary = rig.scan_with(1).expect("today the scan completes");
-    assert!(summary.skipped_dirs + summary.skipped_files > 0, "{summary:?}");
-    assert!(summary.files < 12, "a partial index: {} of 12 files", summary.files);
-    let status: String = rig
-        .index
-        .connection()
-        .query_row("SELECT status FROM scans WHERE id = ?1", [summary.scan_id], |row| row.get(0))
-        .unwrap();
-    assert_eq!(status, "completed", "the partial scan is marked completed");
+    let error = rig.scan_with(1).unwrap_err();
+
+    assert_eq!(lost_volume(error), rig.lease().volume_id.0);
+    assert_eq!(
+        rig.last_scan(),
+        ("interrupted".to_string(), Some("device_lost".to_string()))
+    );
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM entries"),
+        0,
+        "no partial index"
+    );
+    assert_eq!(rig.count("SELECT index_generation FROM volumes"), 0);
+    assert!(!rig.volume_online(), "the volume is offline in the index");
 }
 
 #[test]
-fn current_behavior_a_hung_directory_read_blocks_the_scan_until_it_is_released() {
+fn a_device_pulled_during_a_rescan_keeps_the_previous_index_and_its_history() {
+    let mut rig = Rig::new();
+    put_six_directories(&rig);
+    rig.scan_with(1).unwrap();
+    rig.put_sized("d0/new.bin", 7); // a change a completed rescan would record
+    rig.mark_online();
+    let state_before = rig.index_state();
+    let scans_before = rig.count("SELECT COUNT(*) FROM scans");
+
+    // The first directory read is the root listing; the second one pulls the device.
+    rig.fs
+        .inject(Rule::disconnect(rig.device).op(Op::ReadDir).skip(1));
+    let error = rig.scan_with(1).unwrap_err();
+
+    assert_eq!(lost_volume(error), rig.lease().volume_id.0);
+    assert_eq!(rig.count("SELECT COUNT(*) FROM scans"), scans_before + 1);
+    assert_eq!(
+        rig.last_scan(),
+        ("interrupted".to_string(), Some("device_lost".to_string()))
+    );
+    assert_eq!(
+        rig.index_state(),
+        state_before,
+        "entries, changes, generation and last scan are unchanged"
+    );
+    assert!(!rig.volume_online());
+}
+
+/// Three directory reads after the root fail with a suspect error (EIO / ERROR_IO_DEVICE).
+fn inject_three_suspect_reads(rig: &Rig) {
+    rig.fs.inject(
+        Rule::fail(ErrorSpec::IO_ERROR)
+            .op(Op::ReadDir)
+            .skip(1)
+            .times(3),
+    );
+}
+
+#[test]
+fn three_suspect_errors_and_a_failing_probe_interrupt_the_scan() {
+    let mut rig = Rig::new();
+    put_six_directories(&rig);
+    rig.mark_online();
+    inject_three_suspect_reads(&rig);
+    // Metadata call 1 is the root check; call 2 is the re-probe of the scan root.
+    rig.fs
+        .inject(Rule::fail(ErrorSpec::DEVICE_GONE).op(Op::Metadata).skip(1));
+
+    let error = rig.scan_with(1).unwrap_err();
+
+    assert_eq!(lost_volume(error), rig.lease().volume_id.0);
+    assert_eq!(
+        rig.last_scan(),
+        ("interrupted".to_string(), Some("device_lost".to_string()))
+    );
+    assert_eq!(rig.count("SELECT COUNT(*) FROM entries"), 0);
+    assert!(!rig.volume_online());
+}
+
+#[test]
+fn suspect_errors_with_a_healthy_probe_leave_the_scan_as_it_was_before() {
+    let mut rig = Rig::new();
+    put_six_directories(&rig);
+    inject_three_suspect_reads(&rig);
+
+    let summary = rig
+        .scan_with(1)
+        .expect("the device answers the probe: the scan goes on");
+
+    assert_eq!(
+        summary.skipped_dirs, 3,
+        "the unreadable directories are skipped and counted"
+    );
+    assert!(summary.files < 12);
+    assert_eq!(rig.last_scan().0, "completed");
+}
+
+#[test]
+fn not_found_errors_during_a_scan_never_count_toward_device_loss() {
+    let mut rig = Rig::new();
+    put_six_directories(&rig);
+    // Far more than the threshold; a probe would find the device gone, so any probe would interrupt the scan.
+    rig.fs.inject(
+        Rule::fail(ErrorSpec::NOT_FOUND)
+            .op(Op::ReadDir)
+            .skip(1)
+            .times(5),
+    );
+    rig.fs
+        .inject(Rule::fail(ErrorSpec::DEVICE_GONE).op(Op::Metadata).skip(1));
+
+    let summary = rig.scan_with(1).expect("NotFound is not a device error");
+
+    assert_eq!(summary.skipped_dirs, 5);
+    assert_eq!(rig.last_scan().0, "completed");
+    assert_eq!(
+        rig.fs.count(Op::Metadata),
+        1,
+        "only the root check: no probe was made"
+    );
+}
+
+/// The first `symlink_metadata` is the root check, the next twelve are the sample check, and the
+/// re-probe (after three suspect errors) is the fifth. The probe rule comes first so that it
+/// counts every call; the suspect rule then fails calls 2 to 4. The probe fails once, with a
+/// suspect error too: without a probe, call 5 would be a sample file and the check would go on.
+fn inject_suspect_sample_errors(rig: &Rig, probe_fails: bool) {
+    if probe_fails {
+        rig.fs.inject(
+            Rule::fail(ErrorSpec::IO_ERROR)
+                .op(Op::Metadata)
+                .skip(4)
+                .times(1),
+        );
+    }
+    rig.fs.inject(
+        Rule::fail(ErrorSpec::IO_ERROR)
+            .op(Op::Metadata)
+            .skip(1)
+            .times(3),
+    );
+}
+
+#[test]
+fn suspect_errors_in_the_sample_check_with_a_failing_probe_are_a_lost_device() {
+    let mut rig = Rig::new();
+    put_numbered_files(&rig, 12);
+    rig.scan().unwrap();
+    let scans_before = rig.count("SELECT COUNT(*) FROM scans");
+    let state_before = rig.index_state();
+
+    inject_suspect_sample_errors(&rig, true);
+    let error = rig.scan().unwrap_err();
+
+    assert_eq!(lost_volume(error), rig.lease().volume_id.0);
+    assert_eq!(rig.count("SELECT COUNT(*) FROM scans"), scans_before);
+    assert_eq!(rig.index_state(), state_before);
+}
+
+#[test]
+fn suspect_errors_in_the_sample_check_with_a_healthy_probe_behave_as_before() {
+    let mut rig = Rig::new();
+    put_numbered_files(&rig, 12);
+    rig.scan().unwrap();
+
+    inject_suspect_sample_errors(&rig, false);
+    // Three of the twelve sampled files could not be looked up; nine match, so the volume is the same one.
+    let summary = rig.scan().expect("the device answered the probe");
+
+    assert_eq!(summary.files, 12);
+    assert_eq!(rig.last_scan().0, "completed");
+}
+// ---- a directory read that does not return (A2 step 4) ----
+//
+// The fake blocks the read of `projects` until the test's guard is released. Timeouts are short
+// so that the monitor reacts within a fraction of a second.
+
+fn quick_options(threads: usize) -> ScanOptions {
+    ScanOptions {
+        threads,
+        read_timeout: Duration::from_millis(100),
+        hang_cap: Duration::from_millis(1500),
+        probe_timeout: Duration::from_secs(1),
+        ..ScanOptions::default()
+    }
+}
+
+fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    condition()
+}
+
+impl Rig {
+    fn scan_opts(
+        &mut self,
+        options: &ScanOptions,
+        cancel: &CancelToken,
+    ) -> crate::Result<ScanSummary> {
+        let lease = self.lease();
+        self.index
+            .scan(&lease, Path::new(""), options, &NoProgress, cancel)
+    }
+
+    /// Blocks every `symlink_metadata` call after the root check (so: the device probes) until the
+    /// returned guard is released or dropped.
+    fn hang_probes(&self) -> super::fake::HangGuard {
+        let (rule, guard) = Rule::hang();
+        self.fs.inject(rule.op(Op::Metadata).skip(1));
+        guard
+    }
+
+    /// Blocks every read of `projects` until the returned guard is released or dropped.
+    fn hang_projects(&self) -> super::fake::HangGuard {
+        let (rule, guard) = Rule::hang();
+        self.fs
+            .inject(rule.op(Op::ReadDir).under(self.mount.join("projects")));
+        guard
+    }
+}
+
+#[test]
+fn a_slow_read_on_a_healthy_device_is_probed_once_and_waited_for() {
     let mut rig = Rig::new();
     put_sample_tree(&rig);
-    let (rule, guard) = Rule::hang();
-    rig.fs.inject(rule.op(Op::ReadDir).under(rig.mount.join("projects")));
+    let guard = rig.hang_projects();
+    let options = quick_options(2);
 
-    let lease = rig.lease();
-    let mut index = std::mem::replace(&mut rig.index, Index::open_in_memory().unwrap());
-    let handle = std::thread::spawn(move || {
-        let options = ScanOptions { threads: 2, ..ScanOptions::default() };
-        let result = index.scan(&lease, Path::new(""), &options, &NoProgress, &CancelToken::new());
-        (index, result)
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(
+                guard.wait_until_blocked(1, Duration::from_secs(10)),
+                "a worker is stuck in the read"
+            );
+            std::thread::sleep(Duration::from_millis(400)); // well past read_timeout, before hang_cap
+            guard.release();
+        });
+        rig.scan_opts(&options, &CancelToken::new())
     });
 
-    assert!(guard.wait_until_blocked(1, Duration::from_secs(10)), "a worker is stuck in the hung read");
-    std::thread::sleep(Duration::from_millis(150));
-    assert!(!handle.is_finished(), "nothing lets the scan give up on its own");
+    let summary = result.expect("the device answered the probe: the scan waited and completed");
+    assert_eq!(
+        (summary.files, summary.total_bytes),
+        (5, 40),
+        "same result as a healthy scan"
+    );
+    assert_eq!(rig.last_scan().0, "completed");
+    assert_eq!(
+        rig.fs.count(Op::Metadata),
+        2,
+        "the root check and exactly one probe"
+    );
+    assert_eq!(rig.index.abandoned_workers(), 0);
+}
+
+#[test]
+fn a_hung_read_on_a_lost_device_interrupts_the_scan_and_abandons_the_worker() {
+    let mut rig = Rig::new();
+    put_sample_tree(&rig);
+    rig.scan_with(1).unwrap();
+    rig.put_sized("projects/new.rs", 7);
+    rig.mark_online();
+    let state_before = rig.index_state();
+    let guard = rig.hang_projects();
+    let (fs, device) = (rig.fs.clone(), rig.device);
+    // hang_cap is far away: only the immediate re-probe at read_timeout can end this scan early.
+    let options = ScanOptions {
+        hang_cap: Duration::from_secs(4),
+        ..quick_options(1)
+    };
+
+    let started = std::time::Instant::now();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(guard.wait_until_blocked(1, Duration::from_secs(10)));
+            fs.disconnect(device); // the next probe finds the device gone
+        });
+        rig.scan_opts(&options, &CancelToken::new())
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "one read past read_timeout probed at once"
+    );
+
+    assert_eq!(lost_volume(result.unwrap_err()), rig.lease().volume_id.0);
+    assert_eq!(
+        rig.last_scan(),
+        ("interrupted".to_string(), Some("device_lost".to_string()))
+    );
+    assert_eq!(
+        rig.index_state(),
+        state_before,
+        "the previous index is untouched"
+    );
+    assert!(!rig.volume_online());
+    assert_eq!(
+        rig.index.abandoned_workers(),
+        1,
+        "the stuck worker was abandoned"
+    );
+
+    guard.release(); // the OS call finally returns
+    assert!(
+        wait_until(Duration::from_secs(5), || rig.index.abandoned_workers()
+            == 0),
+        "the thread exited"
+    );
+}
+
+#[test]
+fn a_read_that_outlasts_hang_cap_on_a_healthy_device_fails_with_a_timeout_not_a_lost_device() {
+    let mut rig = Rig::new();
+    put_sample_tree(&rig);
+    let guard = rig.hang_projects();
+    let options = ScanOptions {
+        hang_cap: Duration::from_millis(600),
+        ..quick_options(1)
+    };
+
+    let started = std::time::Instant::now();
+    let error = rig.scan_opts(&options, &CancelToken::new()).unwrap_err();
+
+    match &error {
+        Error::Io { path, source } => {
+            assert_eq!(source.kind(), std::io::ErrorKind::TimedOut);
+            assert!(
+                path.as_deref()
+                    .is_some_and(|path| path.ends_with("projects"))
+            );
+        }
+        other => panic!("expected a timeout Io error, got {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(rig.last_scan(), ("failed".to_string(), None));
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM entries"),
+        0,
+        "no partial index"
+    );
+    assert!(
+        rig.fs.count(Op::Metadata) >= 3,
+        "root check, the read_timeout probe and the final probe"
+    );
+    assert_eq!(rig.index.abandoned_workers(), 1);
 
     guard.release();
-    let (_index, result) = handle.join().unwrap();
-    let summary = result.unwrap();
+    assert!(wait_until(Duration::from_secs(5), || rig
+        .index
+        .abandoned_workers()
+        == 0));
+}
+
+#[test]
+fn cancellation_returns_promptly_while_a_read_is_still_blocked() {
+    let mut rig = Rig::new();
+    put_sample_tree(&rig);
+    let guard = rig.hang_projects();
+    let cancel = CancelToken::new();
+    // Default read_timeout and hang_cap (30 s and 120 s): only the cancellation can end this scan.
+    let options = ScanOptions {
+        threads: 1,
+        ..ScanOptions::default()
+    };
+
+    let started = std::time::Instant::now();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(guard.wait_until_blocked(1, Duration::from_secs(10)));
+            std::thread::sleep(Duration::from_millis(50));
+            cancel.cancel();
+        });
+        rig.scan_opts(&options, &cancel)
+    });
+
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "did not wait for the blocked read"
+    );
+    assert_eq!(rig.last_scan().0, "cancelled");
+    assert_eq!(
+        rig.index.abandoned_workers(),
+        1,
+        "the blocked call itself was not terminated"
+    );
+
+    guard.release();
+    assert!(wait_until(Duration::from_secs(5), || rig
+        .index
+        .abandoned_workers()
+        == 0));
+}
+
+#[test]
+fn cancelling_while_a_probe_is_blocked_returns_promptly_and_counts_both_stuck_threads() {
+    let mut rig = Rig::new();
+    put_sample_tree(&rig);
+    let read_guard = rig.hang_projects();
+    let probe_guard = rig.hang_probes();
+    let cancel = CancelToken::new();
+    // The read passes read_timeout after 100 ms and the re-probe then blocks. probe_timeout and hang_cap
+    // are far away: only the cancellation can end this scan early.
+    let options = ScanOptions {
+        probe_timeout: Duration::from_secs(60),
+        hang_cap: Duration::from_secs(60),
+        ..quick_options(1)
+    };
+
+    let started = std::time::Instant::now();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // The probe call is blocked in the OS: only now is the cancellation sent.
+            assert!(probe_guard.wait_until_blocked(1, Duration::from_secs(10)));
+            cancel.cancel();
+        });
+        rig.scan_opts(&options, &cancel)
+    });
+
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "did not wait for the probe call"
+    );
+    assert_eq!(rig.last_scan().0, "cancelled");
+    assert_eq!(
+        rig.index.abandoned_workers(),
+        2,
+        "the stuck worker and the stuck probe thread"
+    );
+
+    read_guard.release();
+    probe_guard.release();
+    assert!(wait_until(Duration::from_secs(5), || rig
+        .index
+        .abandoned_workers()
+        == 0));
+}
+
+#[test]
+fn a_probe_that_never_returns_is_counted_and_repeated_scans_are_bounded_by_the_cap() {
+    let mut rig = Rig::new();
+    put_sample_tree(&rig);
+    rig.index.set_max_abandoned_workers(2); // one worker plus one probe thread
+    let read_guard = rig.hang_projects();
+    let probe_guard = rig.hang_probes();
+    let options = ScanOptions {
+        probe_timeout: Duration::from_millis(150),
+        hang_cap: Duration::from_secs(60),
+        ..quick_options(1)
+    };
+
+    // The probe call blocks and times out: the loss is confirmed, and both stuck threads are abandoned.
+    let error = rig.scan_opts(&options, &CancelToken::new()).unwrap_err();
+    assert_eq!(lost_volume(error), rig.lease().volume_id.0);
+    assert_eq!(
+        rig.last_scan(),
+        ("interrupted".to_string(), Some("device_lost".to_string()))
+    );
+    assert_eq!(rig.index.abandoned_workers(), 2);
+
+    // Scanning again does not pile up more threads: the cap is reached, so the scan is refused.
+    let scans = rig.count("SELECT COUNT(*) FROM scans");
+    let refused = rig.scan_opts(&options, &CancelToken::new()).unwrap_err();
+    assert!(
+        refused.to_string().contains("scan not started"),
+        "{refused}"
+    );
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM scans"),
+        scans,
+        "no scan row"
+    );
+    assert_eq!(rig.index.abandoned_workers(), 2, "nothing was added");
+
+    read_guard.release();
+    probe_guard.release();
+    assert!(wait_until(Duration::from_secs(5), || rig
+        .index
+        .abandoned_workers()
+        == 0));
+}
+
+#[test]
+fn abandoned_threads_are_capped_and_a_refused_scan_writes_nothing() {
+    let mut rig = Rig::new();
+    put_sample_tree(&rig);
+    rig.index.set_max_abandoned_workers(2);
+    let scans = rig.count("SELECT COUNT(*) FROM scans");
+
+    // Two workers plus a probe thread could be abandoned: 3 > 2, refused before anything is written.
+    let refused = rig
+        .scan_opts(&quick_options(2), &CancelToken::new())
+        .unwrap_err();
+    assert!(
+        matches!(refused, Error::Io { path: None, .. }),
+        "{refused:?}"
+    );
+    assert!(
+        refused.to_string().contains("scan not started"),
+        "{refused}"
+    );
+    assert_eq!(rig.count("SELECT COUNT(*) FROM scans"), scans);
+
+    // One worker plus a probe thread fit. The cancelled scan abandons its stuck worker (1 of 2 slots).
+    let guard = rig.hang_projects();
+    let cancel = CancelToken::new();
+    let options = ScanOptions {
+        threads: 1,
+        ..ScanOptions::default()
+    };
+    let first = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(guard.wait_until_blocked(1, Duration::from_secs(10)));
+            cancel.cancel();
+        });
+        rig.scan_opts(&options, &cancel)
+    });
+    assert!(matches!(first, Err(Error::Cancelled)));
+    assert_eq!(rig.index.abandoned_workers(), 1);
+
+    // 1 live + 2 needed > 2: refused again, nothing written.
+    let scans = rig.count("SELECT COUNT(*) FROM scans");
+    let entries = rig.count("SELECT COUNT(*) FROM entries");
+    let refused = rig
+        .scan_opts(&quick_options(1), &CancelToken::new())
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("scan not started"),
+        "{refused}"
+    );
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM scans"),
+        scans,
+        "no scan row"
+    );
+    assert_eq!(rig.count("SELECT COUNT(*) FROM entries"), entries);
+
+    // Once the stuck thread has exited, the capacity is back.
+    guard.release();
+    assert!(wait_until(Duration::from_secs(5), || rig
+        .index
+        .abandoned_workers()
+        == 0));
+    let summary = rig
+        .scan_opts(&quick_options(1), &CancelToken::new())
+        .expect("capacity is back");
     assert_eq!((summary.files, summary.total_bytes), (5, 40));
 }

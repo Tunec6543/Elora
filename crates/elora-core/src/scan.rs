@@ -29,14 +29,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{OptionalExtension, Statement};
 
 use crate::category::FileCategory;
+use crate::device_error::{DeviceErrorClass, classify_io};
+use crate::device_watch::{
+    DEFAULT_HANG_CAP, DEFAULT_PROBE_TIMEOUT, DEFAULT_READ_TIMEOUT, DEFAULT_SUSPECT_THRESHOLD,
+    DeviceWatch, Fault,
+};
 use crate::fs::{FileKind, Fs};
+use crate::index::Sampled;
 use crate::index::{Index, RootInfo, SampleCheck, from_sql_integer, to_sql_integer, unix_now};
 use crate::progress::{CancelToken, ProgressSink};
+use crate::scan_workers::{Pool, Reservation, worker_count};
 use crate::volume::VolumeId;
 use crate::volume::registry::VolumeLease;
 use crate::volume::scope::{normalize_scope, scope_to_path, scopes_equal, scopes_overlap};
@@ -45,6 +52,9 @@ use crate::{Error, Result};
 /// Directory listings buffered between the workers and the SQLite writer.
 const CHANNEL_CAPACITY: usize = 256;
 /// How often idle workers re-check for cancellation.
+/// Bounds of the monitor's wake-up interval while waiting for listings.
+const MIN_TICK: Duration = Duration::from_millis(5);
+const MAX_TICK: Duration = Duration::from_millis(250);
 const IDLE_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug)]
@@ -53,6 +63,18 @@ pub struct ScanOptions {
     pub threads: usize,
     /// Report progress every this many processed entries (minimum 1).
     pub progress_interval: u64,
+    /// Suspect device errors (see `device_error`) that trigger a re-probe of the device.
+    pub suspect_threshold: u32,
+    /// How long a re-probe may take; a probe that does not answer in time confirms a lost device.
+    pub probe_timeout: Duration,
+    /// A single directory read that takes this long triggers one immediate re-probe of the device
+    /// (not three observations: `suspect_threshold` is for ordinary device errors). If the probe
+    /// does not confirm a loss the scan keeps waiting, up to `hang_cap`.
+    pub read_timeout: Duration,
+    /// A single directory read that takes this long ends the scan: with `Error::DeviceLost` if a final
+    /// probe confirms the loss, otherwise with a timeout `Error::Io` (status `failed`). The stuck
+    /// worker is abandoned; see `scan_workers` for what that means and its limits.
+    pub hang_cap: Duration,
 }
 
 impl Default for ScanOptions {
@@ -60,6 +82,10 @@ impl Default for ScanOptions {
         Self {
             threads: 0,
             progress_interval: 2048,
+            suspect_threshold: DEFAULT_SUSPECT_THRESHOLD,
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+            read_timeout: DEFAULT_READ_TIMEOUT,
+            hang_cap: DEFAULT_HANG_CAP,
         }
     }
 }
@@ -128,6 +154,8 @@ struct Listing {
     /// Set when the directory could not be listed: the OS error text.
     read_error: Option<String>,
     entry_errors: u64,
+    /// What the errors of this directory said about the device.
+    fault: Fault,
 }
 
 struct Queue {
@@ -136,12 +164,16 @@ struct Queue {
     pending: usize,
 }
 
+/// Everything the worker threads use. Owned (behind an `Arc`) by each worker, so that a worker
+/// stuck in an OS call can outlive the scan that started it.
 struct Shared {
     fs: Arc<dyn Fs>,
     queue: Mutex<Queue>,
     wake: Condvar,
+    /// Hint for idle workers; the authoritative abort flag is inside `pool`.
     abort: AtomicBool,
     next_token: AtomicU64,
+    pool: Pool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -209,6 +241,8 @@ struct Writer<'a> {
     baseline: bool,
     processed: u64,
     interval: u64,
+    /// Decides when the device counts as lost.
+    watch: DeviceWatch,
 }
 
 impl Writer<'_> {
@@ -316,6 +350,11 @@ impl Writer<'_> {
         cancel: &CancelToken,
     ) -> Result<()> {
         cancel.check()?;
+        if self.watch.observe_fault(listing.fault)? {
+            return Err(Error::DeviceLost {
+                volume_id: self.summary.volume_id.0,
+            });
+        }
         let Some(dir_index) = self.awaiting_listing.remove(&listing.token) else {
             // The directory itself was not stored (name collision): skip its subtree.
             self.summary.skipped_dirs += 1;
@@ -506,8 +545,20 @@ impl Index {
     /// against the mounted volume; if it does not match, `Error::IdentityMismatch`
     /// is returned and nothing is changed (see `VolumeRegistry::resolve_mismatch`).
     ///
+    /// If the device is lost (see `device_watch`), `Error::DeviceLost` is returned: before a scan
+    /// row exists (root check, sample check) nothing is written; during the scan the scan is
+    /// marked `interrupted` and the volume offline in the index. The caller must then call
+    /// `VolumeRegistry::report_device_lost`; `scan` itself never touches the registry.
+    ///
+    /// A directory read that does not return is handled by `ScanOptions::read_timeout` (one
+    /// immediate re-probe) and `ScanOptions::hang_cap` (the scan ends: `DeviceLost` if a final probe
+    /// confirms the loss, otherwise a timeout `Error::Io`). The stuck worker is abandoned, not
+    /// terminated; the limits of that are described in `scan_workers`. Cancellation also returns
+    /// promptly without waiting for a blocked read. A scan that could exceed the cap of abandoned
+    /// workers is refused before anything is written.
+    ///
     /// Call this on the thread that owns the index; it blocks until done. On
-    /// cancellation or failure the previous index (and its change history) is unchanged.
+    /// cancellation, failure or interruption the previous index (and its change history) is unchanged.
     pub fn scan(
         &mut self,
         lease: &VolumeLease,
@@ -524,8 +575,27 @@ impl Index {
         // Keep the stored spelling of a scope that already exists (case may differ on Windows).
         let scope_key = existing.as_ref().map_or(requested, |root| root.scope.clone());
 
+        // Every worker of this scan, and one probe thread, might have to be abandoned: reserve that
+        // capacity now, before anything is written. Unused slots go back when the scan ends.
+        let threads = worker_count(options.threads);
+        let reservation = self.abandon_ledger().reserve(threads + 1).ok_or_else(|| {
+            Error::from(io::Error::other(format!(
+                "scan not started: {} scan threads from earlier scans are still blocked in OS calls (limit {})",
+                self.abandoned_workers(),
+                self.abandon_ledger().cap(),
+            )))
+        })?;
+
         let root = lease.absolute(&scope_to_path(&scope_key));
-        let metadata = self.fs().symlink_metadata(&root).map_err(|error| Error::io(&root, error))?;
+        let metadata = self.fs().symlink_metadata(&root).map_err(|error| {
+            if classify_io(&error) == DeviceErrorClass::DeviceLost {
+                Error::DeviceLost {
+                    volume_id: lease.volume_id.0,
+                }
+            } else {
+                Error::io(&root, error)
+            }
+        })?;
         if metadata.kind != FileKind::Dir {
             return Err(Error::io(
                 &root,
@@ -534,30 +604,65 @@ impl Index {
         }
 
         // Is this the volume that was indexed? Stats a few files; takes no write lock.
-        if let SampleCheck::Mismatch { checked, matched } =
-            self.verify_volume_sample(lease.volume_id, &lease.mount_point)?
-        {
-            return Err(Error::IdentityMismatch {
-                volume_id: lease.volume_id.0,
-                checked,
-                matched,
-            });
+        // A lost device is reported as such, not as a different device.
+        let mut watch = DeviceWatch::new(
+            Arc::clone(self.fs()),
+            lease.mount_point.clone(),
+            options.suspect_threshold,
+            options.probe_timeout,
+            cancel.clone(),
+            Some(reservation.clone()),
+        );
+        match self.verify_volume_sample_watched(lease.volume_id, &lease.mount_point, &mut watch)? {
+            Sampled::DeviceLost => {
+                return Err(Error::DeviceLost {
+                    volume_id: lease.volume_id.0,
+                });
+            }
+            Sampled::Check(SampleCheck::Mismatch { checked, matched }) => {
+                return Err(Error::IdentityMismatch {
+                    volume_id: lease.volume_id.0,
+                    checked,
+                    matched,
+                });
+            }
+            Sampled::Check(_) => {}
         }
 
         let (root_id, scan_id) = self.begin_scan(lease.volume_id, &scope_key)?;
-        match self.run_scan(&root, &scope_key, lease.volume_id, root_id, scan_id, options, progress, cancel) {
+        let result = self.run_scan(
+            &root,
+            &scope_key,
+            lease.volume_id,
+            root_id,
+            scan_id,
+            options,
+            threads,
+            reservation,
+            progress,
+            cancel,
+        );
+        match result {
             Ok(summary) => Ok(summary),
             Err(error) => {
-                let status = if matches!(error, Error::Cancelled) {
-                    "cancelled"
-                } else {
-                    "failed"
-                };
-                // Best effort: the original error is what the caller needs.
-                let _ = self.connection().execute(
-                    "UPDATE scans SET status = ?1, finished_at = ?2 WHERE id = ?3",
-                    rusqlite::params![status, unix_now(), scan_id],
-                );
+                // A lost device interrupts the scan (and takes the volume offline in the index);
+                // the scan transaction is already rolled back, so the previous index is untouched.
+                // Best effort throughout: the original error is what the caller needs.
+                let interrupted = matches!(error, Error::DeviceLost { .. })
+                    && self
+                        .interrupt_scan_device_lost(scan_id, lease.volume_id)
+                        .unwrap_or(false);
+                if !interrupted {
+                    let status = if matches!(error, Error::Cancelled) {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
+                    let _ = self.connection().execute(
+                        "UPDATE scans SET status = ?1, finished_at = ?2 WHERE id = ?3",
+                        rusqlite::params![status, unix_now(), scan_id],
+                    );
+                }
                 Err(error)
             }
         }
@@ -613,15 +718,13 @@ impl Index {
         root_id: i64,
         scan_id: i64,
         options: &ScanOptions,
+        threads: usize,
+        reservation: Reservation,
         progress: &dyn ProgressSink<ScanProgress>,
         cancel: &CancelToken,
     ) -> Result<ScanSummary> {
-        let threads = if options.threads == 0 {
-            std::thread::available_parallelism().map_or(1, |count| count.get())
-        } else {
-            options.threads
-        };
         let fs = Arc::clone(self.fs());
+        let ledger = Arc::clone(self.abandon_ledger());
 
         // Dropping the transaction on any early return rolls everything back.
         let transaction = self.connection_mut().transaction()?;
@@ -697,9 +800,17 @@ impl Index {
             baseline,
             processed: 0,
             interval: options.progress_interval.max(1),
+            watch: DeviceWatch::new(
+                Arc::clone(&fs),
+                root.to_path_buf(),
+                options.suspect_threshold,
+                options.probe_timeout,
+                cancel.clone(),
+                Some(reservation.clone()),
+            ),
         };
 
-        let shared = Shared {
+        let shared = Arc::new(Shared {
             fs,
             queue: Mutex::new(Queue {
                 dirs: vec![(0, root.to_path_buf())],
@@ -708,30 +819,86 @@ impl Index {
             wake: Condvar::new(),
             abort: AtomicBool::new(false),
             next_token: AtomicU64::new(1),
-        };
+            pool: Pool::new(threads, ledger),
+        });
         let (sender, receiver) = mpsc::sync_channel::<Listing>(CHANNEL_CAPACITY);
 
-        let outcome: Result<()> = std::thread::scope(|scope| {
-            for _ in 0..threads.max(1) {
-                let sender = sender.clone();
-                let shared = &shared;
-                scope.spawn(move || worker(shared, &sender, cancel));
-            }
-            drop(sender);
-
-            let mut result = Ok(());
-            // Leaving the loop early drops `receiver`, which unblocks any
-            // worker waiting to send.
-            for listing in receiver {
-                if let Err(error) = writer.apply(listing, progress, cancel) {
-                    result = Err(error);
+        let mut outcome: Result<()> = Ok(());
+        let mut handles = Vec::with_capacity(threads);
+        for index in 0..threads {
+            let (shared, sender, cancel) = (Arc::clone(&shared), sender.clone(), cancel.clone());
+            let spawned = std::thread::Builder::new()
+                .name(format!("elora-scan-{index}"))
+                .spawn(move || worker(shared, index, sender, cancel));
+            match spawned {
+                Ok(handle) => handles.push(Some(handle)),
+                Err(error) => {
+                    // The slots of workers that never started stay idle; cleanup below handles them.
+                    handles.push(None);
+                    outcome = Err(Error::from(error));
                     break;
                 }
             }
-            shared.abort.store(true, Ordering::Relaxed);
-            shared.wake.notify_all();
-            result
-        });
+        }
+        drop(sender);
+
+        if outcome.is_ok() {
+            let tick = options
+                .read_timeout
+                .min(options.hang_cap)
+                .div_f32(4.0)
+                .clamp(MIN_TICK, MAX_TICK);
+            let mut last_poll = Instant::now();
+            loop {
+                match receiver.recv_timeout(tick) {
+                    Ok(listing) => {
+                        if let Err(error) = writer.apply(listing, progress, cancel) {
+                            outcome = Err(error);
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    // Every worker is done.
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                // Cancellation must not wait for a worker that is stuck in an OS call.
+                if let Err(error) = cancel.check() {
+                    outcome = Err(error);
+                    break;
+                }
+                if last_poll.elapsed() >= tick {
+                    last_poll = Instant::now();
+                    if let Err(error) =
+                        check_for_hung_reads(&shared, &mut writer, options, volume_id)
+                    {
+                        outcome = Err(error);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Terminal cleanup. Order matters: (1) set the abort flag and decide, in one synchronized
+        // step, which workers are inside a read; (2) drop the receiver, which unblocks workers that
+        // are waiting to send; (3) join the workers that cannot be inside a read and detach the rest.
+        let joinable = shared.pool.begin_cleanup(&reservation);
+        shared.abort.store(true, Ordering::Relaxed);
+        drop(receiver);
+        shared.wake.notify_all();
+        let mut worker_panic = None;
+        for (handle, joinable) in handles.into_iter().zip(joinable) {
+            if let Some(handle) = handle {
+                if joinable {
+                    if let Err(payload) = handle.join() {
+                        worker_panic.get_or_insert(payload);
+                    }
+                }
+                // else: abandoned; the thread ends on its own when the OS call returns.
+            }
+        }
+        if let Some(payload) = worker_panic {
+            std::panic::resume_unwind(payload);
+        }
         outcome?;
         cancel.check()?;
 
@@ -797,7 +964,23 @@ fn snapshot(summary: &ScanSummary) -> ScanProgress {
     }
 }
 
-fn worker(shared: &Shared, sender: &SyncSender<Listing>, cancel: &CancelToken) {
+/// Tells the pool that a worker thread has exited, however it exits (also on a panic).
+struct ExitGuard {
+    shared: Arc<Shared>,
+    index: usize,
+}
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        self.shared.pool.worker_exited(self.index);
+    }
+}
+
+fn worker(shared: Arc<Shared>, index: usize, sender: SyncSender<Listing>, cancel: CancelToken) {
+    let _exit = ExitGuard {
+        shared: Arc::clone(&shared),
+        index,
+    };
     loop {
         let (token, path) = {
             let mut queue = lock(&shared.queue);
@@ -819,7 +1002,12 @@ fn worker(shared: &Shared, sender: &SyncSender<Listing>, cancel: &CancelToken) {
             }
         };
 
-        let (listing, subdirectories) = read_directory(token, path, shared);
+        // One synchronized step: the scan is still going, and this worker is now inside a read.
+        if !shared.pool.begin_read(index, &path) {
+            return;
+        }
+        let (listing, subdirectories) = read_directory(token, path, &shared);
+        shared.pool.end_read(index);
         // Send first: the parent's listing must precede its children's.
         if sender.send(listing).is_err() {
             return;
@@ -834,17 +1022,56 @@ fn worker(shared: &Shared, sender: &SyncSender<Listing>, cancel: &CancelToken) {
     }
 }
 
+/// Looks at the reads in progress (never holding the pool lock during I/O). A read that passed
+/// `read_timeout` gets one immediate re-probe; a read that passed `hang_cap` ends the scan.
+fn check_for_hung_reads(
+    shared: &Shared,
+    writer: &mut Writer<'_>,
+    options: &ScanOptions,
+    volume_id: VolumeId,
+) -> Result<()> {
+    let found = shared
+        .pool
+        .poll(Instant::now(), options.read_timeout, options.hang_cap);
+    if let Some(path) = found.past_cap {
+        if writer.watch.probe_now()? {
+            return Err(Error::DeviceLost {
+                volume_id: volume_id.0,
+            });
+        }
+        return Err(Error::io(
+            path,
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "a directory read did not return within {} s",
+                    options.hang_cap.as_secs_f32()
+                ),
+            ),
+        ));
+    }
+    if found.probe && writer.watch.probe_now()? {
+        return Err(Error::DeviceLost {
+            volume_id: volume_id.0,
+        });
+    }
+    Ok(())
+}
+
 fn read_directory(token: u64, path: PathBuf, shared: &Shared) -> (Listing, Vec<(u64, PathBuf)>) {
     let mut subdirectories = Vec::new();
     let entries = match shared.fs.read_dir(&path) {
         Ok(entries) => entries,
         Err(error) => {
+            let mut fault = Fault::default();
+            fault.note(&error);
             let listing = Listing {
                 token,
                 path,
                 children: Vec::new(),
                 read_error: Some(error.to_string()),
                 entry_errors: 0,
+                fault,
             };
             return (listing, subdirectories);
         }
@@ -852,14 +1079,23 @@ fn read_directory(token: u64, path: PathBuf, shared: &Shared) -> (Listing, Vec<(
 
     let mut children = Vec::new();
     let mut entry_errors = 0;
+    let mut fault = Fault::default();
     for item in entries {
-        let Ok(entry) = item else {
-            entry_errors += 1;
-            continue;
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(error) => {
+                entry_errors += 1;
+                fault.note(&error);
+                continue;
+            }
         };
-        let Ok(kind) = entry.file_type() else {
-            entry_errors += 1;
-            continue;
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) => {
+                entry_errors += 1;
+                fault.note(&error);
+                continue;
+            }
         };
         match kind {
             FileKind::Symlink | FileKind::Other => {}
@@ -876,10 +1112,16 @@ fn read_directory(token: u64, path: PathBuf, shared: &Shared) -> (Listing, Vec<(
             }
             FileKind::File => {
                 // On Windows this uses data from the directory listing (no extra syscall).
-                let meta = entry.metadata().ok().map(|metadata| FileMeta {
-                    size: metadata.len,
-                    modified: metadata.modified.map(unix_seconds),
-                });
+                let meta = match entry.metadata() {
+                    Ok(metadata) => Some(FileMeta {
+                        size: metadata.len,
+                        modified: metadata.modified.map(unix_seconds),
+                    }),
+                    Err(error) => {
+                        fault.note(&error);
+                        None
+                    }
+                };
                 children.push(Child {
                     name: entry.name().to_os_string(),
                     kind: ChildKind::File(meta),
@@ -893,6 +1135,7 @@ fn read_directory(token: u64, path: PathBuf, shared: &Shared) -> (Listing, Vec<(
         children,
         read_error: None,
         entry_errors,
+        fault,
     };
     (listing, subdirectories)
 }
@@ -1114,6 +1357,7 @@ mod tests {
         let options = ScanOptions {
             threads: 1,
             progress_interval: 1,
+            ..ScanOptions::default()
         };
         let result = index.scan_dir(&tree.0, &options, &sink, &cancel);
         assert!(matches!(result, Err(Error::Cancelled)));
@@ -1138,6 +1382,7 @@ mod tests {
         let options = ScanOptions {
             threads: 2,
             progress_interval: 1,
+            ..ScanOptions::default()
         };
         let summary = index.scan_dir(&tree.0, &options, &sink, &CancelToken::new()).unwrap();
 
@@ -1284,7 +1529,11 @@ mod tests {
         let cancel = CancelToken::new();
         let trigger = cancel.clone();
         let sink = move |_: ScanProgress| trigger.cancel();
-        let options = ScanOptions { threads: 4, progress_interval: 10 };
+        let options = ScanOptions {
+            threads: 4,
+            progress_interval: 10,
+            ..ScanOptions::default()
+        };
         let result = index.scan_dir(&tree.0, &options, &sink, &cancel);
         assert!(matches!(result, Err(Error::Cancelled)));
         assert_eq!(count(&index, "SELECT COUNT(*) FROM entries"), 0);
@@ -1499,7 +1748,11 @@ mod tests {
         let cancel = CancelToken::new();
         let trigger = cancel.clone();
         let sink = move |_: ScanProgress| trigger.cancel();
-        let options = ScanOptions { threads: 1, progress_interval: 1 };
+        let options = ScanOptions {
+            threads: 1,
+            progress_interval: 1,
+            ..ScanOptions::default()
+        };
         assert!(matches!(
             index.scan_dir(&tree.0, &options, &sink, &cancel),
             Err(Error::Cancelled)
