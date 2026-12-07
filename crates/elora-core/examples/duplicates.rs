@@ -9,6 +9,7 @@ use std::time::Instant;
 use elora_core::duplicates::{DuplicateOptions, DuplicateProgress, DuplicateStage};
 use elora_core::format::format_size;
 use elora_core::index::Index;
+use elora_core::lease_guard::UncheckedLease;
 use elora_core::progress::{CancelToken, NoProgress};
 use elora_core::scan::ScanOptions;
 use elora_core::volume::probe::SysinfoProbe;
@@ -48,6 +49,11 @@ fn main() {
     };
 
     let started = Instant::now();
+    // DEMO BYPASS: `UncheckedLease` deliberately skips lease validation. It is not safe against the
+    // volume being disconnected or replaced while the scan runs. A real application must supply a
+    // probe-based `ScanGuard` instead: one that probes the operating system when it is called and
+    // compares the identity of the volume it finds with the volume of the lease (see
+    // `elora_core::lease_guard`).
     let scan = index
         .scan(
             &lease,
@@ -58,6 +64,7 @@ fn main() {
             },
             &NoProgress,
             &CancelToken::new(),
+            &UncheckedLease,
         )
         .expect("scan");
     println!(

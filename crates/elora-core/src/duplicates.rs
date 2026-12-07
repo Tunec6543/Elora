@@ -594,6 +594,7 @@ fn full_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lease_guard::UncheckedLease;
     use crate::progress::NoProgress;
     use crate::scan::ScanOptions;
     use std::path::Path;
@@ -634,7 +635,14 @@ mod tests {
         let mut index = Index::open_in_memory().unwrap();
         let lease = crate::testutil::test_lease(&index, &tree.0);
         let summary = index
-            .scan(&lease, Path::new(""), &ScanOptions::default(), &NoProgress, &CancelToken::new())
+            .scan(
+                &lease,
+                Path::new(""),
+                &ScanOptions::default(),
+                &NoProgress,
+                &CancelToken::new(),
+                &UncheckedLease,
+            )
             .unwrap();
         (index, summary.root_id, lease)
     }

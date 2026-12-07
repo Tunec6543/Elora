@@ -100,6 +100,34 @@ A2 Step 4  Hung I/O. CLOSED.
     code (Linux: the same set as the uploaded project; Windows: also a large_enum_variant warning in the
     unchanged fs/mod.rs).
 
+A2 Step 5  Lease validation. CLOSED.
+    Index::scan takes a required ScanGuard (lease_guard.rs: LeaseVerdict Current / Stale /
+    IdentityChanged; closures are guards; UncheckedLease is the explicit bypass for tests and demos).
+    The guard is called once, after the workers have exited and just before the final updates and the
+    commit; a cancellation check follows it, so cancellation wins over any verdict. It is not called when
+    the scan ended earlier (Cancelled, DeviceLost, hung-read errors). Stale -> Error::LeaseStale,
+    IdentityChanged -> Error::IdentityChanged: the scan transaction is rolled back (no partial index,
+    previous index untouched) and only afterwards the scan row is marked interrupted (lease_stale /
+    identity_changed) in a transaction of its own, via Index::interrupt_scan (lease reasons only; it
+    refuses DeviceLost and does not touch volumes.online). Migration 0004 (schema v4) adds the two
+    reasons. Registry, VolumeLease and other A1 code are unchanged. Report: A2_STEP5_REPORT.md.
+    Guard contract: the caller's guard probes the OS when called and compares identity; it answers
+    Stale if the lease cannot be confirmed current (including when identity cannot be determined).
+    After IdentityChanged the caller uses resolve_mismatch; after LeaseStale nothing more to record.
+    Residual race: the lease can still change between the guard's answer and the commit; closing it
+    atomically is A3's job (the writer actor). No production code in elora-core calls scan() yet: the
+    probe-based production guard belongs to the A3 job layer and the application (phase D).
+    Verification (actual results):
+      cargo test --workspace --locked:  Linux 216 passed;  Windows 213 passed.
+      Selected tests, Steps 3-4 (cargo test -p elora-core -- scan_workers scenarios device_watch):
+        80 on both platforms.
+      Step 5 tests (17; filter in A2_STEP5_REPORT.md): 17 on both platforms.
+    The 3-test difference (216 vs 213) is the same intentional one as before: three existing #[cfg(unix)]
+    tests in scan.rs. Baseline checks, not Step 5 regressions: cargo fmt --check still fails in the same
+    7 core files as in the uploaded project (duplicates.rs, fs/fake.rs, fs/mod.rs, fs/scenarios.rs,
+    index/mod.rs, index/sample.rs, scan.rs); the Step 5 code itself is formatted. cargo clippy
+    --workspace --all-targets --locked: no errors, only existing warnings.
+
 
 4. PHASE A - MULTI-VOLUME (mandatory before elora-engine)
 ---------------------------------------------------------
@@ -113,8 +141,8 @@ Decisions:
 - Phase A1-A4 must be finished before elora-engine starts.
 Order: A1, A4a, A2, A3, with A4b growing alongside.
 
-A2  Scan outcome semantics (needs A1 and A4a). IN PROGRESS: Steps 1-4 closed, Step 5 pending
-    (not started, awaiting explicit approval).
+A2  Scan outcome semantics (needs A1 and A4a). CLOSED: Steps 1-5 complete. Closing A2 does not
+    complete Phase A: A3 and A4b are still open.
     DeviceLost handling with re-probe and timeout; new scan status "interrupted" with a reason;
     StagingFull and IdentityChanged outcomes; lease re-validation before the stage is completed;
     abandonable workers for hung I/O; volume marked offline.
@@ -125,7 +153,7 @@ A2  Scan outcome semantics (needs A1 and A4a). IN PROGRESS: Steps 1-4 closed, St
       2  Interrupted-scan data model (migration 0003) ..... CLOSED
       3  Device loss during a scan, report_device_lost ..... CLOSED
       4  Hung I/O: read_timeout, hang_cap, abandonable workers ... CLOSED
-      5  Lease re-validation before completion, IdentityChanged ... PENDING
+      5  Lease validation before completion, IdentityChanged ... CLOSED
     StagingFull is deferred to A3. The approved A2 plan document is not in the repo zip; ask the
     user to supply it if needed.
 
@@ -209,5 +237,6 @@ E  React + TypeScript + Tailwind UI
 
 7. NEXT ACTION
 --------------
-A2 Steps 1-4 are closed. A2 Step 5 (lease re-validation before completion, IdentityChanged) is pending:
-do not start it, and do not send a scope for it, until the user asks. Wait for explicit approval.
+A2 is closed. Phase A is NOT complete: A3 (staged scan and writer actor) and A4b (remaining tests and
+the exit criteria) are still open. Do not start elora-engine (phase B) before Phase A is complete.
+Do not start A3 until the user asks; wait for explicit approval of its scope.

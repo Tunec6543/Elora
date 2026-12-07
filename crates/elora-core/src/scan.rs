@@ -42,7 +42,9 @@ use crate::device_watch::{
 use crate::fs::{FileKind, Fs};
 use crate::index::Sampled;
 use crate::index::{Index, RootInfo, SampleCheck, from_sql_integer, to_sql_integer, unix_now};
+use crate::lease_guard::{LeaseVerdict, ScanGuard};
 use crate::progress::{CancelToken, ProgressSink};
+use crate::scan_status::InterruptReason;
 use crate::scan_workers::{Pool, Reservation, worker_count};
 use crate::volume::VolumeId;
 use crate::volume::registry::VolumeLease;
@@ -557,6 +559,16 @@ impl Index {
     /// promptly without waiting for a blocked read. A scan that could exceed the cap of abandoned
     /// workers is refused before anything is written.
     ///
+    /// `guard` validates the lease once, just before the scan is completed (see `lease_guard`): the
+    /// caller's check, with a fresh probe of the volume, is a required argument and cannot be left
+    /// out; `UncheckedLease` is the explicit bypass for tests and demos. `Stale` gives
+    /// `Error::LeaseStale` and a changed device gives `Error::IdentityChanged`; in both cases the
+    /// scan transaction is rolled back, and only afterwards, in a transaction of its own, the scan row
+    /// is marked `interrupted` (`lease_stale` or `identity_changed`). The volume is not touched: after
+    /// `LeaseStale` the caller has nothing more to record, after `IdentityChanged` it uses
+    /// `VolumeRegistry::resolve_mismatch`. The lease can still change between the guard's answer and
+    /// the commit; closing that gap atomically is up to the A3 writer.
+    ///
     /// Call this on the thread that owns the index; it blocks until done. On
     /// cancellation, failure or interruption the previous index (and its change history) is unchanged.
     pub fn scan(
@@ -566,6 +578,7 @@ impl Index {
         options: &ScanOptions,
         progress: &dyn ProgressSink<ScanProgress>,
         cancel: &CancelToken,
+        guard: &dyn ScanGuard,
     ) -> Result<ScanSummary> {
         cancel.check()?;
         let requested = normalize_scope(scope)?;
@@ -631,6 +644,8 @@ impl Index {
 
         let (root_id, scan_id) = self.begin_scan(lease.volume_id, &scope_key)?;
         let result = self.run_scan(
+            lease,
+            guard,
             &root,
             &scope_key,
             lease.volume_id,
@@ -645,13 +660,23 @@ impl Index {
         match result {
             Ok(summary) => Ok(summary),
             Err(error) => {
-                // A lost device interrupts the scan (and takes the volume offline in the index);
-                // the scan transaction is already rolled back, so the previous index is untouched.
-                // Best effort throughout: the original error is what the caller needs.
-                let interrupted = matches!(error, Error::DeviceLost { .. })
-                    && self
+                // An interrupted scan is recorded in a transaction of its own: the scan transaction
+                // has been rolled back by now, so the previous index is untouched. A lost device
+                // also takes the volume offline in the index; a stale lease or a changed device
+                // leaves the volume to the registry. Best effort throughout: the original error is
+                // what the caller needs.
+                let interrupted = match &error {
+                    Error::DeviceLost { .. } => self
                         .interrupt_scan_device_lost(scan_id, lease.volume_id)
-                        .unwrap_or(false);
+                        .unwrap_or(false),
+                    Error::LeaseStale { .. } => self
+                        .interrupt_scan(scan_id, lease.volume_id, InterruptReason::LeaseStale)
+                        .unwrap_or(false),
+                    Error::IdentityChanged { .. } => self
+                        .interrupt_scan(scan_id, lease.volume_id, InterruptReason::IdentityChanged)
+                        .unwrap_or(false),
+                    _ => false,
+                };
                 if !interrupted {
                     let status = if matches!(error, Error::Cancelled) {
                         "cancelled"
@@ -712,6 +737,8 @@ impl Index {
     #[allow(clippy::too_many_arguments)]
     fn run_scan(
         &mut self,
+        lease: &VolumeLease,
+        guard: &dyn ScanGuard,
         root: &Path,
         scope: &str,
         volume_id: VolumeId,
@@ -933,6 +960,25 @@ impl Index {
             }
         }
 
+        // The caller's last word on the lease, as late as it can be given before the commit.
+        // Returning here drops the transaction (a rollback); `scan` records the interruption.
+        // A cancellation that arrived while the guard was running wins over any verdict.
+        let verdict = guard.check(lease);
+        cancel.check()?;
+        match verdict {
+            LeaseVerdict::Current => {}
+            LeaseVerdict::Stale => {
+                return Err(Error::LeaseStale {
+                    volume_id: volume_id.0,
+                });
+            }
+            LeaseVerdict::IdentityChanged => {
+                return Err(Error::IdentityChanged {
+                    volume_id: volume_id.0,
+                });
+            }
+        }
+
         transaction.execute(
             "UPDATE scans SET status = 'completed', finished_at = ?1,
                  file_count = ?2, total_bytes = ?3, skipped_dirs = ?4 WHERE id = ?5",
@@ -1150,6 +1196,7 @@ pub(crate) fn unix_seconds(time: SystemTime) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lease_guard::UncheckedLease;
     use crate::progress::NoProgress;
     use std::sync::Mutex;
 
@@ -1187,6 +1234,7 @@ mod tests {
             options: &ScanOptions,
             progress: &dyn ProgressSink<ScanProgress>,
             cancel: &CancelToken,
+            guard: &dyn ScanGuard,
         ) -> Result<ScanSummary>;
     }
 
@@ -1197,14 +1245,21 @@ mod tests {
             options: &ScanOptions,
             progress: &dyn ProgressSink<ScanProgress>,
             cancel: &CancelToken,
+            guard: &dyn ScanGuard,
         ) -> Result<ScanSummary> {
             let lease = crate::testutil::test_lease(self, dir);
-            self.scan(&lease, Path::new(""), options, progress, cancel)
+            self.scan(&lease, Path::new(""), options, progress, cancel, guard)
         }
     }
 
     fn scan(index: &mut Index, root: &Path) -> Result<ScanSummary> {
-        index.scan_dir(root, &ScanOptions::default(), &NoProgress, &CancelToken::new())
+        index.scan_dir(
+            root,
+            &ScanOptions::default(),
+            &NoProgress,
+            &CancelToken::new(),
+            &UncheckedLease,
+        )
     }
 
     fn count(index: &Index, sql: &str) -> i64 {
@@ -1336,7 +1391,13 @@ mod tests {
         let mut index = Index::open_in_memory().unwrap();
         let cancel = CancelToken::new();
         cancel.cancel();
-        let result = index.scan_dir(&tree.0, &ScanOptions::default(), &NoProgress, &cancel);
+        let result = index.scan_dir(
+            &tree.0,
+            &ScanOptions::default(),
+            &NoProgress,
+            &cancel,
+            &UncheckedLease,
+        );
         assert!(matches!(result, Err(Error::Cancelled)));
         assert_eq!(count(&index, "SELECT COUNT(*) FROM entries"), 0);
         assert_eq!(count(&index, "SELECT COUNT(*) FROM scans"), 0);
@@ -1359,7 +1420,7 @@ mod tests {
             progress_interval: 1,
             ..ScanOptions::default()
         };
-        let result = index.scan_dir(&tree.0, &options, &sink, &cancel);
+        let result = index.scan_dir(&tree.0, &options, &sink, &cancel, &UncheckedLease);
         assert!(matches!(result, Err(Error::Cancelled)));
 
         // The old index is intact: still 5 files, none of the bulk files.
@@ -1384,7 +1445,15 @@ mod tests {
             progress_interval: 1,
             ..ScanOptions::default()
         };
-        let summary = index.scan_dir(&tree.0, &options, &sink, &CancelToken::new()).unwrap();
+        let summary = index
+            .scan_dir(
+                &tree.0,
+                &options,
+                &sink,
+                &CancelToken::new(),
+                &UncheckedLease,
+            )
+            .unwrap();
 
         let reports = reports.lock().unwrap();
         assert!(reports.len() > 1);
@@ -1403,11 +1472,36 @@ mod tests {
         }
         let mut serial = Index::open_in_memory().unwrap();
         let mut parallel = Index::open_in_memory().unwrap();
-        let one = ScanOptions { threads: 1, ..ScanOptions::default() };
-        let many = ScanOptions { threads: 4, ..ScanOptions::default() };
-        let a = serial.scan_dir(&tree.0, &one, &NoProgress, &CancelToken::new()).unwrap();
-        let b = parallel.scan_dir(&tree.0, &many, &NoProgress, &CancelToken::new()).unwrap();
-        assert_eq!((a.files, a.dirs, a.total_bytes), (b.files, b.dirs, b.total_bytes));
+        let one = ScanOptions {
+            threads: 1,
+            ..ScanOptions::default()
+        };
+        let many = ScanOptions {
+            threads: 4,
+            ..ScanOptions::default()
+        };
+        let a = serial
+            .scan_dir(
+                &tree.0,
+                &one,
+                &NoProgress,
+                &CancelToken::new(),
+                &UncheckedLease,
+            )
+            .unwrap();
+        let b = parallel
+            .scan_dir(
+                &tree.0,
+                &many,
+                &NoProgress,
+                &CancelToken::new(),
+                &UncheckedLease,
+            )
+            .unwrap();
+        assert_eq!(
+            (a.files, a.dirs, a.total_bytes),
+            (b.files, b.dirs, b.total_bytes)
+        );
     }
 
     #[test]
@@ -1493,8 +1587,19 @@ mod tests {
         }
         for threads in [1, 2, 3, 8] {
             let mut index = Index::open_in_memory().unwrap();
-            let options = ScanOptions { threads, ..ScanOptions::default() };
-            let summary = index.scan_dir(&tree.0, &options, &NoProgress, &CancelToken::new()).unwrap();
+            let options = ScanOptions {
+                threads,
+                ..ScanOptions::default()
+            };
+            let summary = index
+                .scan_dir(
+                    &tree.0,
+                    &options,
+                    &NoProgress,
+                    &CancelToken::new(),
+                    &UncheckedLease,
+                )
+                .unwrap();
             assert_eq!(summary.files, 121, "threads={threads}");
             assert_eq!(summary.dirs, 1 + 30 + 1 + 60, "threads={threads}");
             assert_eq!(summary.total_bytes, 11 + 60 * 3, "threads={threads}");
@@ -1512,8 +1617,19 @@ mod tests {
         }
         for round in 0..30 {
             let mut index = Index::open_in_memory().unwrap();
-            let options = ScanOptions { threads: 6, ..ScanOptions::default() };
-            let summary = index.scan_dir(&tree.0, &options, &NoProgress, &CancelToken::new()).unwrap();
+            let options = ScanOptions {
+                threads: 6,
+                ..ScanOptions::default()
+            };
+            let summary = index
+                .scan_dir(
+                    &tree.0,
+                    &options,
+                    &NoProgress,
+                    &CancelToken::new(),
+                    &UncheckedLease,
+                )
+                .unwrap();
             assert_eq!(summary.files, 200, "round {round}");
             assert_eq!(summary.total_bytes, 600, "round {round}");
         }
@@ -1534,7 +1650,7 @@ mod tests {
             progress_interval: 10,
             ..ScanOptions::default()
         };
-        let result = index.scan_dir(&tree.0, &options, &sink, &cancel);
+        let result = index.scan_dir(&tree.0, &options, &sink, &cancel, &UncheckedLease);
         assert!(matches!(result, Err(Error::Cancelled)));
         assert_eq!(count(&index, "SELECT COUNT(*) FROM entries"), 0);
     }
@@ -1570,6 +1686,37 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn the_scan_dir_helper_passes_the_guard_through() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        let stale = |_: &VolumeLease| LeaseVerdict::Stale;
+
+        let error = index
+            .scan_dir(
+                &tree.0,
+                &ScanOptions::default(),
+                &NoProgress,
+                &CancelToken::new(),
+                &stale,
+            )
+            .unwrap_err();
+
+        assert!(matches!(error, Error::LeaseStale { .. }), "{error:?}");
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM scans WHERE status = 'interrupted' AND interrupt_reason = 'lease_stale'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(&index, "SELECT COUNT(*) FROM entries"),
+            0,
+            "nothing was committed"
+        );
     }
 
     #[test]
@@ -1754,7 +1901,7 @@ mod tests {
             ..ScanOptions::default()
         };
         assert!(matches!(
-            index.scan_dir(&tree.0, &options, &sink, &cancel),
+            index.scan_dir(&tree.0, &options, &sink, &cancel, &UncheckedLease),
             Err(Error::Cancelled)
         ));
 
@@ -1776,10 +1923,32 @@ mod tests {
         }
         let mut serial = Index::open_in_memory().unwrap();
         let mut parallel = Index::open_in_memory().unwrap();
-        let one = ScanOptions { threads: 1, ..ScanOptions::default() };
-        let many = ScanOptions { threads: 6, ..ScanOptions::default() };
-        serial.scan_dir(&tree.0, &one, &NoProgress, &CancelToken::new()).unwrap();
-        parallel.scan_dir(&tree.0, &many, &NoProgress, &CancelToken::new()).unwrap();
+        let one = ScanOptions {
+            threads: 1,
+            ..ScanOptions::default()
+        };
+        let many = ScanOptions {
+            threads: 6,
+            ..ScanOptions::default()
+        };
+        serial
+            .scan_dir(
+                &tree.0,
+                &one,
+                &NoProgress,
+                &CancelToken::new(),
+                &UncheckedLease,
+            )
+            .unwrap();
+        parallel
+            .scan_dir(
+                &tree.0,
+                &many,
+                &NoProgress,
+                &CancelToken::new(),
+                &UncheckedLease,
+            )
+            .unwrap();
 
         for number in 0..80 {
             match number % 4 {
@@ -1789,8 +1958,24 @@ mod tests {
                 _ => {}
             }
         }
-        let a = serial.scan_dir(&tree.0, &one, &NoProgress, &CancelToken::new()).unwrap();
-        let b = parallel.scan_dir(&tree.0, &many, &NoProgress, &CancelToken::new()).unwrap();
+        let a = serial
+            .scan_dir(
+                &tree.0,
+                &one,
+                &NoProgress,
+                &CancelToken::new(),
+                &UncheckedLease,
+            )
+            .unwrap();
+        let b = parallel
+            .scan_dir(
+                &tree.0,
+                &many,
+                &NoProgress,
+                &CancelToken::new(),
+                &UncheckedLease,
+            )
+            .unwrap();
         assert_eq!(a.changes, b.changes);
         assert_eq!((a.files, a.dirs, a.total_bytes), (b.files, b.dirs, b.total_bytes));
         assert_eq!(changes(&serial, &a), changes(&parallel, &b));

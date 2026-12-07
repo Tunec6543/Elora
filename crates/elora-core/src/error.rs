@@ -49,6 +49,16 @@ pub enum Error {
     DeviceLost {
         volume_id: i64,
     },
+    /// At completion the scan's lease could not be confirmed current. This includes the case where the
+    /// guard could not determine the volume's identity: it does not necessarily mean that the same
+    /// volume was positively confirmed.
+    LeaseStale {
+        volume_id: i64,
+    },
+    /// At completion a different device was found where the scan's volume was.
+    IdentityChanged {
+        volume_id: i64,
+    },
 }
 
 impl Error {
@@ -100,6 +110,18 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "the device of volume {volume_id} was disconnected or lost"
+                )
+            }
+            Self::LeaseStale { volume_id } => {
+                write!(
+                    f,
+                    "the lease of volume {volume_id} was no longer valid when the scan finished"
+                )
+            }
+            Self::IdentityChanged { volume_id } => {
+                write!(
+                    f,
+                    "a different device was found where volume {volume_id} was when the scan finished"
                 )
             }
         }
@@ -159,5 +181,17 @@ mod tests {
         assert!(error.to_string().contains("volume 4"));
         assert_eq!(error.device_error_class(), None);
         assert!(!error.is_definitive_device_loss() && !error.is_suspected_device_loss());
+    }
+
+    #[test]
+    fn lease_errors_name_the_volume_and_are_not_io_errors() {
+        let stale = Error::LeaseStale { volume_id: 5 };
+        let changed = Error::IdentityChanged { volume_id: 6 };
+        assert!(stale.to_string().contains("volume 5"));
+        assert!(changed.to_string().contains("volume 6"));
+        for error in [&stale, &changed] {
+            assert_eq!(error.device_error_class(), None);
+            assert!(!error.is_definitive_device_loss() && !error.is_suspected_device_loss());
+        }
     }
 }

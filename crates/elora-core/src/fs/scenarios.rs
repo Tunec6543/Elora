@@ -11,6 +11,7 @@
 //! None of these tests depends on the operating system, so they run the same on Linux
 //! and on Windows.
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +20,9 @@ use super::fake::{DeviceId, ErrorSpec, FakeFs, Op, Rule};
 use crate::Error;
 use crate::duplicates::{DuplicateOptions, DuplicateReport, DuplicateStats};
 use crate::index::{Index, SampleCheck};
+use crate::lease_guard::{LeaseVerdict, ScanGuard, UncheckedLease};
 use crate::progress::{CancelToken, NoProgress};
-use crate::scan::{ChangeCounts, ScanOptions, ScanSummary};
+use crate::scan::{ChangeCounts, ScanOptions, ScanProgress, ScanSummary};
 use crate::testutil::{TempDir, test_lease};
 use crate::volume::VolumeId;
 use crate::volume::registry::VolumeLease;
@@ -63,8 +65,18 @@ impl Rig {
 
     fn scan_with(&mut self, threads: usize) -> crate::Result<ScanSummary> {
         let lease = self.lease();
-        let options = ScanOptions { threads, ..ScanOptions::default() };
-        self.index.scan(&lease, Path::new(""), &options, &NoProgress, &CancelToken::new())
+        let options = ScanOptions {
+            threads,
+            ..ScanOptions::default()
+        };
+        self.index.scan(
+            &lease,
+            Path::new(""),
+            &options,
+            &NoProgress,
+            &CancelToken::new(),
+            &UncheckedLease,
+        )
     }
 
     fn scan(&mut self) -> crate::Result<ScanSummary> {
@@ -163,7 +175,17 @@ fn a_scan_over_the_fake_gives_the_same_result_as_a_scan_over_the_real_filesystem
     let mut real_index = Index::open_in_memory().unwrap();
     let lease = test_lease(&real_index, &dir.0);
     let real_summary = real_index
-        .scan(&lease, Path::new(""), &ScanOptions { threads: 2, ..ScanOptions::default() }, &NoProgress, &CancelToken::new())
+        .scan(
+            &lease,
+            Path::new(""),
+            &ScanOptions {
+                threads: 2,
+                ..ScanOptions::default()
+            },
+            &NoProgress,
+            &CancelToken::new(),
+            &UncheckedLease,
+        )
         .unwrap();
 
     let key = |summary: &ScanSummary| {
@@ -199,7 +221,14 @@ fn a_duplicate_search_over_the_fake_gives_the_same_report_as_over_the_real_files
     let mut real_index = Index::open_in_memory().unwrap();
     let lease = test_lease(&real_index, &dir.0);
     let real_summary = real_index
-        .scan(&lease, Path::new(""), &ScanOptions::default(), &NoProgress, &CancelToken::new())
+        .scan(
+            &lease,
+            Path::new(""),
+            &ScanOptions::default(),
+            &NoProgress,
+            &CancelToken::new(),
+            &UncheckedLease,
+        )
         .unwrap();
     let real_report = real_index
         .find_duplicates(&lease, real_summary.root_id, &duplicate_options(), &NoProgress, &CancelToken::new())
@@ -363,7 +392,14 @@ fn a_volume_that_reappears_at_another_mount_point_is_rescanned_without_changes()
     let lease = VolumeLease::new(first.volume_id, new_mount, 2);
     let second = rig
         .index
-        .scan(&lease, Path::new(""), &ScanOptions::default(), &NoProgress, &CancelToken::new())
+        .scan(
+            &lease,
+            Path::new(""),
+            &ScanOptions::default(),
+            &NoProgress,
+            &CancelToken::new(),
+            &UncheckedLease,
+        )
         .unwrap();
 
     assert!(!second.first_scan);
@@ -684,8 +720,14 @@ impl Rig {
         cancel: &CancelToken,
     ) -> crate::Result<ScanSummary> {
         let lease = self.lease();
-        self.index
-            .scan(&lease, Path::new(""), options, &NoProgress, cancel)
+        self.index.scan(
+            &lease,
+            Path::new(""),
+            options,
+            &NoProgress,
+            cancel,
+            &UncheckedLease,
+        )
     }
 
     /// Blocks every `symlink_metadata` call after the root check (so: the device probes) until the
@@ -1031,4 +1073,274 @@ fn abandoned_threads_are_capped_and_a_refused_scan_writes_nothing() {
         .scan_opts(&quick_options(1), &CancelToken::new())
         .expect("capacity is back");
     assert_eq!((summary.files, summary.total_bytes), (5, 40));
+}
+
+// ---- the lease is validated once, just before a scan is completed (A2 step 5) ----
+
+impl Rig {
+    fn scan_guarded(
+        &mut self,
+        threads: usize,
+        guard: &dyn ScanGuard,
+    ) -> crate::Result<ScanSummary> {
+        let lease = self.lease();
+        let options = ScanOptions {
+            threads,
+            ..ScanOptions::default()
+        };
+        self.index.scan(
+            &lease,
+            Path::new(""),
+            &options,
+            &NoProgress,
+            &CancelToken::new(),
+            guard,
+        )
+    }
+}
+
+fn stale(_: &VolumeLease) -> LeaseVerdict {
+    LeaseVerdict::Stale
+}
+
+fn identity_changed(_: &VolumeLease) -> LeaseVerdict {
+    LeaseVerdict::IdentityChanged
+}
+
+#[test]
+fn a_stale_lease_at_completion_interrupts_a_first_scan_and_leaves_no_index() {
+    let mut rig = Rig::new();
+    put_six_directories(&rig);
+    rig.mark_online();
+
+    let error = rig.scan_guarded(1, &stale).unwrap_err();
+
+    let volume_id = rig.lease().volume_id.0;
+    assert!(
+        matches!(error, Error::LeaseStale { volume_id: id } if id == volume_id),
+        "{error:?}"
+    );
+    // The scan transaction was rolled back, and the interruption was recorded afterwards, on its own.
+    assert_eq!(
+        rig.last_scan(),
+        ("interrupted".to_string(), Some("lease_stale".to_string()))
+    );
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM entries"),
+        0,
+        "no partial index"
+    );
+    assert_eq!(rig.count("SELECT COUNT(*) FROM changes"), 0);
+    assert_eq!(rig.count("SELECT index_generation FROM volumes"), 0);
+    assert!(
+        rig.volume_online(),
+        "the registry owns the online state: a stale lease leaves it alone"
+    );
+}
+
+#[test]
+fn a_stale_lease_at_completion_keeps_the_previous_index_on_a_rescan() {
+    let mut rig = Rig::new();
+    put_six_directories(&rig);
+    rig.scan_with(1).unwrap();
+    rig.put_sized("d0/new.bin", 7); // a change a completed rescan would record
+    rig.mark_online();
+    let state_before = rig.index_state();
+    let scans_before = rig.count("SELECT COUNT(*) FROM scans");
+
+    let error = rig.scan_guarded(1, &stale).unwrap_err();
+
+    assert!(matches!(error, Error::LeaseStale { .. }), "{error:?}");
+    assert_eq!(rig.count("SELECT COUNT(*) FROM scans"), scans_before + 1);
+    assert_eq!(
+        rig.last_scan(),
+        ("interrupted".to_string(), Some("lease_stale".to_string()))
+    );
+    assert_eq!(
+        rig.index_state(),
+        state_before,
+        "entries, changes, generation and last scan are unchanged"
+    );
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM entries WHERE name = 'new.bin'"),
+        0
+    );
+    assert!(rig.volume_online());
+}
+
+#[test]
+fn a_changed_identity_at_completion_interrupts_the_scan_with_its_own_reason() {
+    let mut rig = Rig::new();
+    put_six_directories(&rig);
+    rig.scan_with(1).unwrap();
+    rig.put_sized("d0/new.bin", 7);
+    rig.mark_online();
+    let state_before = rig.index_state();
+
+    let error = rig.scan_guarded(1, &identity_changed).unwrap_err();
+
+    let volume_id = rig.lease().volume_id.0;
+    assert!(
+        matches!(error, Error::IdentityChanged { volume_id: id } if id == volume_id),
+        "{error:?}"
+    );
+    assert_eq!(
+        rig.last_scan(),
+        (
+            "interrupted".to_string(),
+            Some("identity_changed".to_string())
+        )
+    );
+    assert_eq!(rig.index_state(), state_before);
+    assert!(
+        rig.volume_online(),
+        "after IdentityChanged the caller resolves the volume with the registry"
+    );
+}
+
+#[test]
+fn a_current_lease_completes_exactly_as_an_unchecked_scan() {
+    let current = |_: &VolumeLease| LeaseVerdict::Current;
+    let mut guarded = Rig::new();
+    put_six_directories(&guarded);
+    let mut unchecked = Rig::new();
+    put_six_directories(&unchecked);
+
+    let with_guard = guarded.scan_guarded(1, &current).unwrap();
+    let without_guard = unchecked.scan_guarded(1, &UncheckedLease).unwrap();
+
+    assert_eq!(
+        (
+            with_guard.files,
+            with_guard.total_bytes,
+            with_guard.skipped_dirs
+        ),
+        (
+            without_guard.files,
+            without_guard.total_bytes,
+            without_guard.skipped_dirs
+        )
+    );
+    assert_eq!((with_guard.files, with_guard.total_bytes), (12, 120));
+    assert_eq!(guarded.last_scan(), ("completed".to_string(), None));
+    assert_eq!(guarded.index_state(), unchecked.index_state());
+    assert_eq!(guarded.count("SELECT index_generation FROM volumes"), 1);
+}
+
+#[test]
+fn the_guard_is_called_exactly_once_with_the_scans_lease() {
+    let mut rig = Rig::new();
+    put_six_directories(&rig);
+    let seen = RefCell::new(Vec::new());
+    let guard = |lease: &VolumeLease| {
+        seen.borrow_mut().push(lease.clone());
+        LeaseVerdict::Current
+    };
+
+    rig.scan_guarded(2, &guard).unwrap();
+
+    assert_eq!(*seen.borrow(), vec![rig.lease()]);
+}
+
+#[test]
+fn the_guard_is_not_called_when_the_device_is_lost() {
+    let mut rig = Rig::new();
+    put_six_directories(&rig);
+    rig.fs.inject(Rule::disconnect(rig.device).from_call(13));
+    let calls = Cell::new(0);
+    let guard = |_: &VolumeLease| {
+        calls.set(calls.get() + 1);
+        LeaseVerdict::Stale
+    };
+
+    let error = rig.scan_guarded(1, &guard).unwrap_err();
+
+    assert!(
+        matches!(error, Error::DeviceLost { .. }),
+        "device loss wins: {error:?}"
+    );
+    assert_eq!(
+        calls.get(),
+        0,
+        "a scan that ended early never reaches the guard"
+    );
+    assert_eq!(
+        rig.last_scan(),
+        ("interrupted".to_string(), Some("device_lost".to_string()))
+    );
+}
+
+#[test]
+fn the_guard_is_not_called_when_the_scan_is_cancelled() {
+    let mut rig = Rig::new();
+    put_six_directories(&rig);
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    let sink = move |_: ScanProgress| trigger.cancel();
+    let options = ScanOptions {
+        threads: 1,
+        progress_interval: 1,
+        ..ScanOptions::default()
+    };
+    let calls = Cell::new(0);
+    let guard = |_: &VolumeLease| {
+        calls.set(calls.get() + 1);
+        LeaseVerdict::Stale
+    };
+
+    let lease = rig.lease();
+    let result = rig
+        .index
+        .scan(&lease, Path::new(""), &options, &sink, &cancel, &guard);
+
+    assert!(
+        matches!(result, Err(Error::Cancelled)),
+        "cancellation wins over a stale verdict: {result:?}"
+    );
+    assert_eq!(calls.get(), 0);
+    assert_eq!(rig.last_scan().0, "cancelled");
+}
+
+#[test]
+fn a_cancellation_that_arrives_while_the_guard_runs_wins_and_rolls_the_scan_back() {
+    let mut rig = Rig::new();
+    put_six_directories(&rig);
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    let calls = Cell::new(0);
+    // The guard itself cancels the scan and still answers `Current`.
+    let guard = |_: &VolumeLease| {
+        calls.set(calls.get() + 1);
+        trigger.cancel();
+        LeaseVerdict::Current
+    };
+    let options = ScanOptions {
+        threads: 1,
+        ..ScanOptions::default()
+    };
+
+    let lease = rig.lease();
+    let result = rig.index.scan(
+        &lease,
+        Path::new(""),
+        &options,
+        &NoProgress,
+        &cancel,
+        &guard,
+    );
+
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert_eq!(calls.get(), 1, "the scan reached the guard");
+    assert_eq!(rig.last_scan().0, "cancelled");
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM entries"),
+        0,
+        "rolled back: no partial index"
+    );
+    assert_eq!(rig.count("SELECT COUNT(*) FROM changes"), 0);
+    assert_eq!(rig.count("SELECT index_generation FROM volumes"), 0);
+    assert_eq!(
+        rig.count("SELECT COALESCE(last_scan_id, 0) FROM volumes"),
+        0
+    );
 }

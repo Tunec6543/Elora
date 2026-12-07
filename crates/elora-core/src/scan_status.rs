@@ -44,6 +44,12 @@ pub enum InterruptReason {
     /// The device was disconnected or lost during the scan (definitive, or a
     /// suspicion already confirmed by a re-probe).
     DeviceLost,
+    /// When the scan finished its lease could not be confirmed current. This includes the case where the
+    /// guard could not determine the volume's identity: it does not necessarily mean that the same
+    /// volume was positively confirmed.
+    LeaseStale,
+    /// When the scan finished a different device was found where its volume was.
+    IdentityChanged,
 }
 
 impl InterruptReason {
@@ -51,6 +57,8 @@ impl InterruptReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::DeviceLost => "device_lost",
+            Self::LeaseStale => "lease_stale",
+            Self::IdentityChanged => "identity_changed",
         }
     }
 
@@ -58,6 +66,8 @@ impl InterruptReason {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "device_lost" => Some(Self::DeviceLost),
+            "lease_stale" => Some(Self::LeaseStale),
+            "identity_changed" => Some(Self::IdentityChanged),
             _ => None,
         }
     }
@@ -85,5 +95,18 @@ mod tests {
         assert_eq!(ScanStatus::parse("paused"), None);
         assert_eq!(ScanStatus::parse(""), None);
         assert_eq!(InterruptReason::parse("staging_full"), None);
+    }
+
+    #[test]
+    fn the_new_reasons_round_trip_through_their_stored_text() {
+        for (reason, text) in [
+            (InterruptReason::DeviceLost, "device_lost"),
+            (InterruptReason::LeaseStale, "lease_stale"),
+            (InterruptReason::IdentityChanged, "identity_changed"),
+        ] {
+            assert_eq!(reason.as_str(), text);
+            assert_eq!(InterruptReason::parse(text), Some(reason));
+        }
+        assert_eq!(InterruptReason::parse("lease-stale"), None);
     }
 }

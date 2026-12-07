@@ -7,6 +7,7 @@ use super::probe::FakeProbe;
 use super::registry::{MismatchResolution, VolumeEvent, VolumeLease, VolumeRegistry};
 use super::{Confidence, MediaClass, ScanPolicy, VolumeId, VolumeSnapshot};
 use crate::index::{ChangeKind, Index};
+use crate::lease_guard::UncheckedLease;
 use crate::progress::{CancelToken, NoProgress};
 use crate::scan::{ChangeCounts, ScanOptions, ScanProgress, ScanSummary};
 use crate::testutil::TempDir;
@@ -62,6 +63,7 @@ impl World {
             &ScanOptions::default(),
             &NoProgress,
             &CancelToken::new(),
+            &UncheckedLease,
         )
     }
 
@@ -865,9 +867,14 @@ fn the_index_generation_counts_applied_scans_only() {
         ..ScanOptions::default()
     };
     assert!(matches!(
-        world
-            .index
-            .scan(&lease, Path::new(""), &options, &sink, &cancel),
+        world.index.scan(
+            &lease,
+            Path::new(""),
+            &options,
+            &sink,
+            &cancel,
+            &UncheckedLease
+        ),
         Err(Error::Cancelled)
     ));
     assert_eq!(

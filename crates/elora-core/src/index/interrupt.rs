@@ -1,37 +1,77 @@
 //! Recording an interrupted scan (A2).
 
 use super::{Index, unix_now};
-use crate::Result;
 use crate::scan_status::{InterruptReason, ScanStatus};
 use crate::volume::VolumeId;
+use crate::{Error, Result};
+use rusqlite::Connection;
+
+/// Marks a still-running scan of `volume_id` as interrupted. `true` if a row was changed.
+fn mark_interrupted(
+    connection: &Connection,
+    scan_id: i64,
+    volume_id: VolumeId,
+    reason: InterruptReason,
+) -> Result<bool> {
+    let changed = connection.execute(
+        "UPDATE scans SET status = ?1, interrupt_reason = ?2, finished_at = ?3
+         WHERE id = ?4 AND status = ?5
+           AND root_id IN (SELECT id FROM roots WHERE volume_id = ?6)",
+        rusqlite::params![
+            ScanStatus::Interrupted.as_str(),
+            reason.as_str(),
+            unix_now(),
+            scan_id,
+            ScanStatus::Running.as_str(),
+            volume_id.0,
+        ],
+    )?;
+    Ok(changed > 0)
+}
 
 impl Index {
-    /// Records that the device of a running scan was lost: marks the scan
-    /// `interrupted` with reason `device_lost`, sets its `finished_at`, and marks
-    /// the volume offline, in one transaction.
+    /// Records that a running scan was interrupted because of its lease: marks the scan row
+    /// `interrupted` with `reason` (`LeaseStale` or `IdentityChanged`) and sets its `finished_at`,
+    /// in a transaction of its own. `DeviceLost` is refused with an error and nothing is written:
+    /// it needs [`Index::interrupt_scan_device_lost`], which also marks the volume offline.
     ///
-    /// Only a scan that is still `running` and belongs to `volume_id` is touched;
-    /// otherwise nothing is changed and `false` is returned. The index itself
-    /// (`entries`, `changes`, `index_generation`, `last_scan_id`) is never modified,
-    /// so the previous index stays as it was.
+    /// Only a scan that is still `running` and belongs to `volume_id` is touched; otherwise
+    /// nothing is changed and `false` is returned. Nothing else is written: not the volume
+    /// (`online` stays as the registry left it) and not the index (`entries`, `changes`,
+    /// `index_generation`, `last_scan_id`), so the previous index stays as it was.
     ///
-    /// Not called by `scan()` yet: it records an outcome the caller has already decided on.
+    /// `scan` calls this after its own transaction has been rolled back, so the two never overlap.
+    pub fn interrupt_scan(
+        &self,
+        scan_id: i64,
+        volume_id: VolumeId,
+        reason: InterruptReason,
+    ) -> Result<bool> {
+        if reason == InterruptReason::DeviceLost {
+            return Err(Error::System(
+                "interrupt_scan does not record a lost device: use interrupt_scan_device_lost"
+                    .to_string(),
+            ));
+        }
+        let transaction = self.connection().unchecked_transaction()?;
+        let changed = mark_interrupted(&transaction, scan_id, volume_id, reason)?;
+        transaction.commit()?;
+        Ok(changed)
+    }
+
+    /// Records that the device of a running scan was lost: like [`Index::interrupt_scan`] with
+    /// reason `device_lost`, and the volume is marked offline in the same transaction.
+    ///
+    /// Nothing is changed if the scan is not a running scan of `volume_id`; the index itself is
+    /// never modified. `scan` calls this when it ends with `Error::DeviceLost`.
     pub fn interrupt_scan_device_lost(&self, scan_id: i64, volume_id: VolumeId) -> Result<bool> {
         let transaction = self.connection().unchecked_transaction()?;
-        let changed = transaction.execute(
-            "UPDATE scans SET status = ?1, interrupt_reason = ?2, finished_at = ?3
-             WHERE id = ?4 AND status = ?5
-               AND root_id IN (SELECT id FROM roots WHERE volume_id = ?6)",
-            rusqlite::params![
-                ScanStatus::Interrupted.as_str(),
-                InterruptReason::DeviceLost.as_str(),
-                unix_now(),
-                scan_id,
-                ScanStatus::Running.as_str(),
-                volume_id.0,
-            ],
-        )?;
-        if changed == 0 {
+        if !mark_interrupted(
+            &transaction,
+            scan_id,
+            volume_id,
+            InterruptReason::DeviceLost,
+        )? {
             return Ok(false);
         }
         self.set_volume_offline(volume_id)?;
@@ -195,5 +235,116 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(fixture.scan(2), first);
+    }
+
+    #[test]
+    fn interrupt_scan_marks_a_running_scan_with_the_given_reason() {
+        for reason in [
+            InterruptReason::LeaseStale,
+            InterruptReason::IdentityChanged,
+        ] {
+            let fixture = Fixture::new();
+            assert!(
+                fixture
+                    .index
+                    .interrupt_scan(2, VolumeId(1), reason)
+                    .unwrap(),
+                "{reason:?}"
+            );
+
+            let (status, stored, finished_at) = fixture.scan(2);
+            assert_eq!(ScanStatus::parse(&status), Some(ScanStatus::Interrupted));
+            assert_eq!(
+                stored.as_deref().and_then(InterruptReason::parse),
+                Some(reason)
+            );
+            assert!(finished_at.is_some_and(|time| time > 0));
+        }
+
+        // A lost device has its own path (it also takes the volume offline); this one refuses it
+        // and writes nothing.
+        let fixture = Fixture::new();
+        let volume_before = fixture.volume(1);
+        let refused = fixture
+            .index
+            .interrupt_scan(2, VolumeId(1), InterruptReason::DeviceLost);
+        assert!(matches!(refused, Err(Error::System(_))), "{refused:?}");
+        assert_eq!(fixture.scan(2), ("running".to_string(), None, None));
+        assert_eq!(fixture.volume(1), volume_before);
+    }
+
+    #[test]
+    fn interrupt_scan_leaves_the_volume_and_the_index_untouched() {
+        let fixture = Fixture::new();
+        let volume_before = fixture.volume(1);
+        let entries = fixture.count("SELECT COUNT(*) FROM entries");
+        let changes = fixture.count("SELECT COUNT(*) FROM changes");
+
+        assert!(
+            fixture
+                .index
+                .interrupt_scan(2, VolumeId(1), InterruptReason::LeaseStale)
+                .unwrap()
+        );
+
+        assert_eq!(
+            fixture.volume(1),
+            volume_before,
+            "online, last_seen_at, generation and last scan"
+        );
+        assert_eq!(
+            fixture.volume(1).0,
+            1,
+            "the volume stays online: the registry owns that state"
+        );
+        assert_eq!(fixture.count("SELECT COUNT(*) FROM entries"), entries);
+        assert_eq!(fixture.count("SELECT COUNT(*) FROM changes"), changes);
+        assert_eq!(fixture.scan(1).0, "completed");
+        assert_eq!(fixture.volume(2).0, 1);
+    }
+
+    #[test]
+    fn interrupt_scan_changes_nothing_unless_the_scan_is_running_and_belongs_to_the_volume() {
+        let fixture = Fixture::new();
+
+        // Already completed.
+        assert!(
+            !fixture
+                .index
+                .interrupt_scan(1, VolumeId(1), InterruptReason::IdentityChanged)
+                .unwrap()
+        );
+        assert_eq!(fixture.scan(1).0, "completed");
+        // Unknown scan.
+        assert!(
+            !fixture
+                .index
+                .interrupt_scan(99, VolumeId(1), InterruptReason::IdentityChanged)
+                .unwrap()
+        );
+        // Running, but on another volume.
+        assert!(
+            !fixture
+                .index
+                .interrupt_scan(2, VolumeId(2), InterruptReason::IdentityChanged)
+                .unwrap()
+        );
+        assert_eq!(fixture.scan(2), ("running".to_string(), None, None));
+
+        // A second call after a successful one changes nothing more.
+        assert!(
+            fixture
+                .index
+                .interrupt_scan(2, VolumeId(1), InterruptReason::LeaseStale)
+                .unwrap()
+        );
+        let first = fixture.scan(2);
+        assert!(
+            !fixture
+                .index
+                .interrupt_scan(2, VolumeId(1), InterruptReason::IdentityChanged)
+                .unwrap()
+        );
+        assert_eq!(fixture.scan(2), first, "the first reason is kept");
     }
 }

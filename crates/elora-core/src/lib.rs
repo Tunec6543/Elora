@@ -12,6 +12,7 @@ pub mod error;
 pub mod format;
 pub mod fs;
 pub mod index;
+pub mod lease_guard;
 pub mod progress;
 pub mod scan;
 pub mod scan_status;
