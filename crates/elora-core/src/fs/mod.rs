@@ -103,13 +103,21 @@ impl FsEntry {
         Self {
             name: entry.file_name(),
             path: entry.path(),
-            kind: entry.file_type().map(FileKind::from_std).map_err(|error| error.kind()),
+            kind: entry
+                .file_type()
+                .map(FileKind::from_std)
+                .map_err(|error| error.kind()),
             source: EntrySource::Real(entry),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn fixed(name: OsString, path: PathBuf, kind: FileKind, metadata: Option<FsMetadata>) -> Self {
+    pub(crate) fn fixed(
+        name: OsString,
+        path: PathBuf,
+        kind: FileKind,
+        metadata: Option<FsMetadata>,
+    ) -> Self {
         Self {
             name,
             path,
@@ -135,8 +143,12 @@ impl FsEntry {
     /// directory listing and costs no extra system call.
     pub fn metadata(&self) -> io::Result<FsMetadata> {
         match &self.source {
-            EntrySource::Real(entry) => entry.metadata().map(|metadata| FsMetadata::from_std(&metadata)),
-            EntrySource::Fixed(metadata) => metadata.ok_or_else(|| io::Error::other("metadata unavailable")),
+            EntrySource::Real(entry) => entry
+                .metadata()
+                .map(|metadata| FsMetadata::from_std(&metadata)),
+            EntrySource::Fixed(metadata) => {
+                metadata.ok_or_else(|| io::Error::other("metadata unavailable"))
+            }
         }
     }
 
@@ -144,7 +156,9 @@ impl FsEntry {
     pub fn is_reparse_point(&self) -> bool {
         match &self.source {
             #[cfg(windows)]
-            EntrySource::Real(entry) => entry.metadata().is_ok_and(|metadata| has_reparse_point(&metadata)),
+            EntrySource::Real(entry) => entry
+                .metadata()
+                .is_ok_and(|metadata| has_reparse_point(&metadata)),
             #[cfg(not(windows))]
             EntrySource::Real(_) => false,
             EntrySource::Fixed(metadata) => metadata.is_some_and(|metadata| metadata.reparse_point),
@@ -193,7 +207,9 @@ impl Seek for RealFile {
 
 impl FsFile for RealFile {
     fn metadata(&self) -> io::Result<FsMetadata> {
-        self.0.metadata().map(|metadata| FsMetadata::from_std(&metadata))
+        self.0
+            .metadata()
+            .map(|metadata| FsMetadata::from_std(&metadata))
     }
 }
 

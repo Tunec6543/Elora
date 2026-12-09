@@ -6,10 +6,12 @@
 //!   `stat` call per file is needed.
 //! - Each worker sends one `Listing` per directory over a bounded channel
 //!   (backpressure keeps memory flat) and only then queues the subdirectories,
-//!   so a parent's listing always reaches the writer before its children's.
-//! - Exactly one thread (the caller's, which owns the [`Index`]) writes to SQLite.
-//! - The whole scan is one transaction. Readers keep seeing the previous index
-//!   until commit, and a cancelled or failed scan leaves the previous index intact.
+//!   so a parent's listing always reaches staging before its children's.
+//! - The caller writes listings to a per-scan staging database, then replays them
+//!   through the existing diff writer in their original order.
+//! - Filesystem traversal is staged without holding a main-index transaction. Replaying a
+//!   completed stage is one main-index transaction, so readers keep seeing the previous index
+//!   until commit and a cancelled or failed apply leaves it intact.
 //!
 //! Incremental rescan:
 //! - The walk is always complete, but the writer diffs every directory listing
@@ -31,7 +33,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{OptionalExtension, Statement};
+use rusqlite::{OptionalExtension, Statement, TransactionBehavior};
 
 use crate::category::FileCategory;
 use crate::device_error::{DeviceErrorClass, classify_io};
@@ -41,7 +43,10 @@ use crate::device_watch::{
 };
 use crate::fs::{FileKind, Fs};
 use crate::index::Sampled;
-use crate::index::{Index, RootInfo, SampleCheck, from_sql_integer, to_sql_integer, unix_now};
+use crate::index::{
+    Index, RootInfo, SampleCheck, StageMetadata, StageStore, StagedChild, StagedChildKind,
+    StagedDirectory, from_sql_integer, to_sql_integer, unix_now,
+};
 use crate::lease_guard::{LeaseVerdict, ScanGuard};
 use crate::progress::{CancelToken, ProgressSink};
 use crate::scan_status::InterruptReason;
@@ -243,8 +248,6 @@ struct Writer<'a> {
     baseline: bool,
     processed: u64,
     interval: u64,
-    /// Decides when the device counts as lost.
-    watch: DeviceWatch,
 }
 
 impl Writer<'_> {
@@ -269,7 +272,9 @@ impl Writer<'_> {
         for row in rows {
             let (name, id, is_dir, size, modified, subtree_bytes, subtree_files) = row?;
             let subtree = match (subtree_bytes, subtree_files) {
-                (Some(bytes), Some(files)) => Some((from_sql_integer(bytes)?, from_sql_integer(files)?)),
+                (Some(bytes), Some(files)) => {
+                    Some((from_sql_integer(bytes)?, from_sql_integer(files)?))
+                }
                 _ => None,
             };
             children.insert(
@@ -345,18 +350,13 @@ impl Writer<'_> {
         self.summary.total_bytes = self.summary.total_bytes.saturating_add(size);
     }
 
-    fn apply(
+    fn apply_staged(
         &mut self,
         listing: Listing,
         progress: &dyn ProgressSink<ScanProgress>,
         cancel: &CancelToken,
     ) -> Result<()> {
         cancel.check()?;
-        if self.watch.observe_fault(listing.fault)? {
-            return Err(Error::DeviceLost {
-                volume_id: self.summary.volume_id.0,
-            });
-        }
         let Some(dir_index) = self.awaiting_listing.remove(&listing.token) else {
             // The directory itself was not stored (name collision): skip its subtree.
             self.summary.skipped_dirs += 1;
@@ -586,7 +586,9 @@ impl Index {
             .ok_or(Error::VolumeNotFound(lease.volume_id.0))?;
         let existing = self.find_scope(lease.volume_id, &requested)?;
         // Keep the stored spelling of a scope that already exists (case may differ on Windows).
-        let scope_key = existing.as_ref().map_or(requested, |root| root.scope.clone());
+        let scope_key = existing
+            .as_ref()
+            .map_or(requested, |root| root.scope.clone());
 
         // Every worker of this scan, and one probe thread, might have to be abandoned: reserve that
         // capacity now, before anything is written. Unused slots go back when the scan ends.
@@ -752,10 +754,159 @@ impl Index {
     ) -> Result<ScanSummary> {
         let fs = Arc::clone(self.fs());
         let ledger = Arc::clone(self.abandon_ledger());
+        let staging_dir = self.staging_dir().to_path_buf();
 
-        // Dropping the transaction on any early return rolls everything back.
-        let transaction = self.connection_mut().transaction()?;
+        // Device monitoring stays active while the filesystem is scanned. The main database
+        // transaction is deliberately deferred until the completed stage is ready to replay.
+        let mut watch = DeviceWatch::new(
+            Arc::clone(&fs),
+            root.to_path_buf(),
+            options.suspect_threshold,
+            options.probe_timeout,
+            cancel.clone(),
+            Some(reservation.clone()),
+        );
 
+        let shared = Arc::new(Shared {
+            fs,
+            queue: Mutex::new(Queue {
+                dirs: vec![(0, root.to_path_buf())],
+                pending: 1,
+            }),
+            wake: Condvar::new(),
+            abort: AtomicBool::new(false),
+            next_token: AtomicU64::new(1),
+            pool: Pool::new(threads, ledger),
+        });
+        let (sender, receiver) = mpsc::sync_channel::<Listing>(CHANNEL_CAPACITY);
+        let mut stage = StageStore::create(
+            &staging_dir,
+            StageMetadata {
+                scan_id,
+                root_id,
+                volume_id: volume_id.0,
+            },
+        )?;
+
+        let mut outcome: Result<()> = Ok(());
+        let mut handles = Vec::with_capacity(threads);
+        for index in 0..threads {
+            let (shared, sender, cancel) = (Arc::clone(&shared), sender.clone(), cancel.clone());
+            let spawned = std::thread::Builder::new()
+                .name(format!("elora-scan-{index}"))
+                .spawn(move || worker(shared, index, sender, cancel));
+            match spawned {
+                Ok(handle) => handles.push(Some(handle)),
+                Err(error) => {
+                    // The slots of workers that never started stay idle; cleanup below handles them.
+                    handles.push(None);
+                    outcome = Err(Error::from(error));
+                    break;
+                }
+            }
+        }
+        drop(sender);
+
+        if outcome.is_ok() {
+            let tick = options
+                .read_timeout
+                .min(options.hang_cap)
+                .div_f32(4.0)
+                .clamp(MIN_TICK, MAX_TICK);
+            let mut last_poll = Instant::now();
+            loop {
+                match receiver.recv_timeout(tick) {
+                    Ok(listing) => {
+                        if let Err(error) = cancel.check() {
+                            outcome = Err(error);
+                            break;
+                        }
+                        match watch.observe_fault(listing.fault) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                outcome = Err(Error::DeviceLost {
+                                    volume_id: volume_id.0,
+                                });
+                                break;
+                            }
+                            Err(error) => {
+                                outcome = Err(error);
+                                break;
+                            }
+                        }
+                        let staged = match staged_directory(&root, listing) {
+                            Ok(staged) => staged,
+                            Err(error) => {
+                                outcome = Err(error);
+                                break;
+                            }
+                        };
+                        if let Err(error) = stage.append_directory(&staged) {
+                            outcome = Err(error);
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    // Every worker is done.
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                // Cancellation must not wait for a worker that is stuck in an OS call.
+                if let Err(error) = cancel.check() {
+                    outcome = Err(error);
+                    break;
+                }
+                if last_poll.elapsed() >= tick {
+                    last_poll = Instant::now();
+                    if let Err(error) =
+                        check_for_hung_reads(&shared, &mut watch, options, volume_id)
+                    {
+                        outcome = Err(error);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Terminal cleanup. Order matters: (1) set the abort flag and decide, in one synchronized
+        // step, which workers are inside a read; (2) drop the receiver, which unblocks workers that
+        // are waiting to send; (3) join the workers that cannot be inside a read and detach the rest.
+        let joinable = shared.pool.begin_cleanup(&reservation);
+        shared.abort.store(true, Ordering::Relaxed);
+        drop(receiver);
+        shared.wake.notify_all();
+        let mut worker_panic = None;
+        for (handle, joinable) in handles.into_iter().zip(joinable) {
+            if let Some(handle) = handle {
+                if joinable {
+                    if let Err(payload) = handle.join() {
+                        worker_panic.get_or_insert(payload);
+                    }
+                }
+                // else: abandoned; the thread ends on its own when the OS call returns.
+            }
+        }
+        if let Some(payload) = worker_panic {
+            std::panic::resume_unwind(payload);
+        }
+        outcome?;
+        cancel.check()?;
+        stage.complete()?;
+        let mut reader = StageStore::open_completed(stage.path())?;
+        let expected = StageMetadata {
+            scan_id,
+            root_id,
+            volume_id: volume_id.0,
+        };
+        if reader.metadata() != expected {
+            return Err(Error::System(
+                "staging metadata does not match the active scan".into(),
+            ));
+        }
+        // Only now, after all filesystem I/O and staging writes have finished, open the
+        // main-index transaction. Readers and other volumes remain unblocked during scanning.
+        let transaction = self
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing_root: Option<(i64, Option<i64>, Option<i64>)> = transaction
             .query_row(
                 "SELECT id, subtree_bytes, subtree_files FROM entries
@@ -766,9 +917,10 @@ impl Index {
             .optional()?;
         let baseline = existing_root.is_none();
         let (root_row, root_old_totals) = match existing_root {
-            Some((id, Some(bytes), Some(files))) => {
-                (id, Some((from_sql_integer(bytes)?, from_sql_integer(files)?)))
-            }
+            Some((id, Some(bytes), Some(files))) => (
+                id,
+                Some((from_sql_integer(bytes)?, from_sql_integer(files)?)),
+            ),
             Some((id, _, _)) => (id, None),
             None => {
                 transaction.execute(
@@ -779,7 +931,6 @@ impl Index {
                 (transaction.last_insert_rowid(), None)
             }
         };
-
         let mut writer = Writer {
             select_children: transaction.prepare(
                 "SELECT name, id, is_dir, size, modified, subtree_bytes, subtree_files
@@ -827,107 +978,13 @@ impl Index {
             baseline,
             processed: 0,
             interval: options.progress_interval.max(1),
-            watch: DeviceWatch::new(
-                Arc::clone(&fs),
-                root.to_path_buf(),
-                options.suspect_threshold,
-                options.probe_timeout,
-                cancel.clone(),
-                Some(reservation.clone()),
-            ),
         };
-
-        let shared = Arc::new(Shared {
-            fs,
-            queue: Mutex::new(Queue {
-                dirs: vec![(0, root.to_path_buf())],
-                pending: 1,
-            }),
-            wake: Condvar::new(),
-            abort: AtomicBool::new(false),
-            next_token: AtomicU64::new(1),
-            pool: Pool::new(threads, ledger),
-        });
-        let (sender, receiver) = mpsc::sync_channel::<Listing>(CHANNEL_CAPACITY);
-
-        let mut outcome: Result<()> = Ok(());
-        let mut handles = Vec::with_capacity(threads);
-        for index in 0..threads {
-            let (shared, sender, cancel) = (Arc::clone(&shared), sender.clone(), cancel.clone());
-            let spawned = std::thread::Builder::new()
-                .name(format!("elora-scan-{index}"))
-                .spawn(move || worker(shared, index, sender, cancel));
-            match spawned {
-                Ok(handle) => handles.push(Some(handle)),
-                Err(error) => {
-                    // The slots of workers that never started stay idle; cleanup below handles them.
-                    handles.push(None);
-                    outcome = Err(Error::from(error));
-                    break;
-                }
-            }
+        while let Some(directory) = reader.next_directory()? {
+            cancel.check()?;
+            let listing = listing_from_stage(&root, directory);
+            writer.apply_staged(listing, progress, cancel)?;
         }
-        drop(sender);
-
-        if outcome.is_ok() {
-            let tick = options
-                .read_timeout
-                .min(options.hang_cap)
-                .div_f32(4.0)
-                .clamp(MIN_TICK, MAX_TICK);
-            let mut last_poll = Instant::now();
-            loop {
-                match receiver.recv_timeout(tick) {
-                    Ok(listing) => {
-                        if let Err(error) = writer.apply(listing, progress, cancel) {
-                            outcome = Err(error);
-                            break;
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    // Every worker is done.
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-                // Cancellation must not wait for a worker that is stuck in an OS call.
-                if let Err(error) = cancel.check() {
-                    outcome = Err(error);
-                    break;
-                }
-                if last_poll.elapsed() >= tick {
-                    last_poll = Instant::now();
-                    if let Err(error) =
-                        check_for_hung_reads(&shared, &mut writer, options, volume_id)
-                    {
-                        outcome = Err(error);
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Terminal cleanup. Order matters: (1) set the abort flag and decide, in one synchronized
-        // step, which workers are inside a read; (2) drop the receiver, which unblocks workers that
-        // are waiting to send; (3) join the workers that cannot be inside a read and detach the rest.
-        let joinable = shared.pool.begin_cleanup(&reservation);
-        shared.abort.store(true, Ordering::Relaxed);
-        drop(receiver);
-        shared.wake.notify_all();
-        let mut worker_panic = None;
-        for (handle, joinable) in handles.into_iter().zip(joinable) {
-            if let Some(handle) = handle {
-                if joinable {
-                    if let Err(payload) = handle.join() {
-                        worker_panic.get_or_insert(payload);
-                    }
-                }
-                // else: abandoned; the thread ends on its own when the OS call returns.
-            }
-        }
-        if let Some(payload) = worker_panic {
-            std::panic::resume_unwind(payload);
-        }
-        outcome?;
-        cancel.check()?;
+        drop(reader);
 
         let (mut dirs, summary) = writer.finish();
 
@@ -940,9 +997,11 @@ impl Index {
             }
         }
         {
-            let mut update = transaction
-                .prepare("UPDATE entries SET subtree_bytes = ?1, subtree_files = ?2 WHERE id = ?3")?;
-            let mut update_change = transaction.prepare("UPDATE changes SET new_size = ?1 WHERE id = ?2")?;
+            let mut update = transaction.prepare(
+                "UPDATE entries SET subtree_bytes = ?1, subtree_files = ?2 WHERE id = ?3",
+            )?;
+            let mut update_change =
+                transaction.prepare("UPDATE changes SET new_size = ?1 WHERE id = ?2")?;
             for (index, dir) in dirs.iter().enumerate() {
                 if index % 1024 == 0 {
                     cancel.check()?;
@@ -955,7 +1014,8 @@ impl Index {
                     ])?;
                 }
                 if let Some(change_id) = dir.change_id {
-                    update_change.execute(rusqlite::params![to_sql_integer(dir.bytes)?, change_id])?;
+                    update_change
+                        .execute(rusqlite::params![to_sql_integer(dir.bytes)?, change_id])?;
                 }
             }
         }
@@ -996,8 +1056,85 @@ impl Index {
             rusqlite::params![scan_id, unix_now(), volume_id.0],
         )?;
         transaction.commit()?;
+        let _ = stage.remove();
         progress.report(snapshot(&summary));
         Ok(summary)
+    }
+}
+
+fn staged_directory(root: &Path, listing: Listing) -> Result<StagedDirectory> {
+    let relative = listing.path.strip_prefix(root).map_err(|_| {
+        Error::System("scanner produced a directory outside the requested scan root".into())
+    })?;
+    let relative_path = relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    let children = listing
+        .children
+        .into_iter()
+        .map(|child| {
+            let kind = match child.kind {
+                ChildKind::File(meta) => StagedChildKind::File {
+                    size: meta.map(|meta| meta.size),
+                    modified: meta.and_then(|meta| meta.modified),
+                },
+                ChildKind::Dir { token } => StagedChildKind::Directory { token },
+            };
+            StagedChild {
+                name: child.name.to_string_lossy().into_owned(),
+                kind,
+            }
+        })
+        .collect();
+    Ok(StagedDirectory {
+        token: listing.token,
+        relative_path,
+        read_error: listing.read_error,
+        entry_errors: listing.entry_errors,
+        fault_lost: listing.fault.lost,
+        fault_suspects: listing.fault.suspects,
+        children,
+    })
+}
+
+fn listing_from_stage(root: &Path, directory: StagedDirectory) -> Listing {
+    let children = directory
+        .children
+        .into_iter()
+        .map(|child| {
+            let kind = match child.kind {
+                StagedChildKind::File { size, modified } => match size {
+                    Some(size) => ChildKind::File(Some(FileMeta { size, modified })),
+                    None => ChildKind::File(None),
+                },
+                StagedChildKind::Directory { token } => ChildKind::Dir { token },
+            };
+            Child {
+                name: OsString::from(child.name),
+                kind,
+            }
+        })
+        .collect();
+    let path = if directory.relative_path.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(&directory.relative_path)
+    };
+    Listing {
+        token: directory.token,
+        path,
+        children,
+        read_error: directory.read_error,
+        entry_errors: directory.entry_errors,
+        fault: Fault {
+            lost: directory.fault_lost,
+            suspects: directory.fault_suspects,
+        },
     }
 }
 
@@ -1072,7 +1209,7 @@ fn worker(shared: Arc<Shared>, index: usize, sender: SyncSender<Listing>, cancel
 /// `read_timeout` gets one immediate re-probe; a read that passed `hang_cap` ends the scan.
 fn check_for_hung_reads(
     shared: &Shared,
-    writer: &mut Writer<'_>,
+    watch: &mut DeviceWatch,
     options: &ScanOptions,
     volume_id: VolumeId,
 ) -> Result<()> {
@@ -1080,7 +1217,7 @@ fn check_for_hung_reads(
         .pool
         .poll(Instant::now(), options.read_timeout, options.hang_cap);
     if let Some(path) = found.past_cap {
-        if writer.watch.probe_now()? {
+        if watch.probe_now()? {
             return Err(Error::DeviceLost {
                 volume_id: volume_id.0,
             });
@@ -1096,7 +1233,7 @@ fn check_for_hung_reads(
             ),
         ));
     }
-    if found.probe && writer.watch.probe_now()? {
+    if found.probe && watch.probe_now()? {
         return Err(Error::DeviceLost {
             volume_id: volume_id.0,
         });
@@ -1207,7 +1344,10 @@ mod tests {
             let path = std::env::temp_dir().join(format!(
                 "elora-scan-{label}-{}-{}",
                 std::process::id(),
-                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
             ));
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
@@ -1263,7 +1403,10 @@ mod tests {
     }
 
     fn count(index: &Index, sql: &str) -> i64 {
-        index.connection().query_row(sql, [], |row| row.get(0)).unwrap()
+        index
+            .connection()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
     }
 
     fn sample_tree() -> TempTree {
@@ -1328,7 +1471,10 @@ mod tests {
             .unwrap();
         assert_eq!((extension.as_str(), category.as_str()), ("png", "image"));
         assert_eq!(
-            count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'summary.TXT' AND extension = 'txt'"),
+            count(
+                &index,
+                "SELECT COUNT(*) FROM entries WHERE name = 'summary.TXT' AND extension = 'txt'"
+            ),
             1
         );
     }
@@ -1339,7 +1485,13 @@ mod tests {
         let mut index = Index::open_in_memory().unwrap();
         let summary = scan(&mut index, &tree.0).unwrap();
 
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name = '.hidden'"), 1);
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM entries WHERE name = '.hidden'"
+            ),
+            1
+        );
 
         let (status, files, bytes): (String, i64, i64) = index
             .connection()
@@ -1379,10 +1531,28 @@ mod tests {
         assert_eq!(first.root_id, second.root_id);
         assert_ne!(first.scan_id, second.scan_id);
         assert_eq!(count(&index, "SELECT COUNT(*) FROM roots"), 1);
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'photo.PNG'"), 0);
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'new.bin'"), 1);
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM entries WHERE name = 'photo.PNG'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM entries WHERE name = 'new.bin'"
+            ),
+            1
+        );
         assert_eq!(second.total_bytes, 40 - 20 + 7);
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE parent_id IS NULL"), 1);
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM entries WHERE parent_id IS NULL"
+            ),
+            1
+        );
     }
 
     #[test]
@@ -1424,14 +1594,33 @@ mod tests {
         assert!(matches!(result, Err(Error::Cancelled)));
 
         // The old index is intact: still 5 files, none of the bulk files.
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE is_dir = 0"), 5);
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name LIKE 'file%'"), 0);
+        assert_eq!(
+            count(&index, "SELECT COUNT(*) FROM entries WHERE is_dir = 0"),
+            5
+        );
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM entries WHERE name LIKE 'file%'"
+            ),
+            0
+        );
         let old_status: String = index
             .connection()
-            .query_row("SELECT status FROM scans WHERE id = ?1", [before.scan_id], |row| row.get(0))
+            .query_row(
+                "SELECT status FROM scans WHERE id = ?1",
+                [before.scan_id],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(old_status, "completed");
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM scans WHERE status = 'cancelled'"), 1);
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM scans WHERE status = 'cancelled'"
+            ),
+            1
+        );
     }
 
     #[test]
@@ -1461,7 +1650,11 @@ mod tests {
         assert_eq!(last.files, summary.files);
         assert_eq!(last.dirs, summary.dirs);
         assert_eq!(last.bytes, summary.total_bytes);
-        assert!(reports.windows(2).all(|pair| pair[0].files <= pair[1].files));
+        assert!(
+            reports
+                .windows(2)
+                .all(|pair| pair[0].files <= pair[1].files)
+        );
     }
 
     #[test]
@@ -1529,8 +1722,17 @@ mod tests {
             .execute("INSERT INTO scans (root_id, started_at) VALUES (1, 0)", [])
             .unwrap();
         scan(&mut index, &tree.0).unwrap();
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM scans WHERE status = 'running'"), 0);
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM scans WHERE status = 'failed'"), 1);
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM scans WHERE status = 'running'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(&index, "SELECT COUNT(*) FROM scans WHERE status = 'failed'"),
+            1
+        );
     }
 
     #[cfg(unix)]
@@ -1543,7 +1745,13 @@ mod tests {
         let summary = scan(&mut index, &tree.0).unwrap();
         assert_eq!(summary.files, 5);
         assert_eq!(summary.total_bytes, 40);
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name LIKE 'link_to%'"), 0);
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM entries WHERE name LIKE 'link_to%'"
+            ),
+            0
+        );
     }
 
     #[cfg(unix)]
@@ -1613,7 +1821,10 @@ mod tests {
     fn repeated_parallel_scans_never_hang_or_lose_entries() {
         let tree = TempTree::new("repeat");
         for number in 0..200 {
-            tree.write(&format!("d{}/e{}/f{number}.dat", number % 13, number % 5), 3);
+            tree.write(
+                &format!("d{}/e{}/f{number}.dat", number % 13, number % 5),
+                3,
+            );
         }
         for round in 0..30 {
             let mut index = Index::open_in_memory().unwrap();
@@ -1745,11 +1956,17 @@ mod tests {
         assert_eq!(
             count(
                 &index,
-                &format!("SELECT COUNT(*) FROM entries WHERE last_seen_scan != {}", first.scan_id)
+                &format!(
+                    "SELECT COUNT(*) FROM entries WHERE last_seen_scan != {}",
+                    first.scan_id
+                )
             ),
             0
         );
-        assert_eq!((second.files, second.dirs, second.total_bytes), (first.files, first.dirs, first.total_bytes));
+        assert_eq!(
+            (second.files, second.dirs, second.total_bytes),
+            (first.files, first.dirs, first.total_bytes)
+        );
     }
 
     #[test]
@@ -1763,16 +1980,32 @@ mod tests {
         tree.write("projects/app.rs", 25); // 10 -> 25
         let second = scan(&mut index, &tree.0).unwrap();
 
-        assert_eq!(second.changes, ChangeCounts { added: 1, removed: 1, modified: 1 });
+        assert_eq!(
+            second.changes,
+            ChangeCounts {
+                added: 1,
+                removed: 1,
+                modified: 1
+            }
+        );
         let found = changes(&index, &second);
         assert_eq!(found.len(), 3);
         let by_name = |name: &str| found.iter().find(|c| c.path.ends_with(name)).unwrap();
         assert_eq!(by_name("photo.PNG").kind, Kind::Removed);
-        assert_eq!((by_name("photo.PNG").old_size, by_name("photo.PNG").new_size), (Some(20), None));
+        assert_eq!(
+            (by_name("photo.PNG").old_size, by_name("photo.PNG").new_size),
+            (Some(20), None)
+        );
         assert_eq!(by_name("new.bin").kind, Kind::Added);
-        assert_eq!((by_name("new.bin").old_size, by_name("new.bin").new_size), (None, Some(7)));
+        assert_eq!(
+            (by_name("new.bin").old_size, by_name("new.bin").new_size),
+            (None, Some(7))
+        );
         assert_eq!(by_name("app.rs").kind, Kind::Modified);
-        assert_eq!((by_name("app.rs").old_size, by_name("app.rs").new_size), (Some(10), Some(25)));
+        assert_eq!(
+            (by_name("app.rs").old_size, by_name("app.rs").new_size),
+            (Some(10), Some(25))
+        );
         assert!(found.iter().all(|c| !c.is_dir));
         assert_eq!(second.total_bytes, 40 - 20 + 7 + 15);
     }
@@ -1787,11 +2020,19 @@ mod tests {
             .write(true)
             .open(tree.0.join("photo.PNG"))
             .unwrap();
-        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
         drop(file);
 
         let second = scan(&mut index, &tree.0).unwrap();
-        assert_eq!(second.changes, ChangeCounts { added: 0, removed: 0, modified: 1 });
+        assert_eq!(
+            second.changes,
+            ChangeCounts {
+                added: 0,
+                removed: 0,
+                modified: 1
+            }
+        );
         let found = changes(&index, &second);
         assert_eq!((found[0].old_size, found[0].new_size), (Some(20), Some(20)));
     }
@@ -1807,14 +2048,27 @@ mod tests {
         }
         let second = scan(&mut index, &tree.0).unwrap();
 
-        assert_eq!(second.changes, ChangeCounts { added: 1, removed: 0, modified: 0 });
+        assert_eq!(
+            second.changes,
+            ChangeCounts {
+                added: 1,
+                removed: 0,
+                modified: 0
+            }
+        );
         let found = changes(&index, &second);
         assert_eq!(found.len(), 1);
         assert!(found[0].is_dir);
         assert!(found[0].path.ends_with("fresh"));
         assert_eq!(found[0].new_size, Some(300));
         // The rows themselves exist.
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name LIKE 'f%.dat'"), 30);
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM entries WHERE name LIKE 'f%.dat'"
+            ),
+            30
+        );
         assert_eq!(subtree(&index, "fresh"), (300, 30));
     }
 
@@ -1827,13 +2081,23 @@ mod tests {
         std::fs::remove_dir_all(tree.0.join("projects")).unwrap(); // 17 bytes, 3 files
         let second = scan(&mut index, &tree.0).unwrap();
 
-        assert_eq!(second.changes, ChangeCounts { added: 0, removed: 1, modified: 0 });
+        assert_eq!(
+            second.changes,
+            ChangeCounts {
+                added: 0,
+                removed: 1,
+                modified: 0
+            }
+        );
         let found = changes(&index, &second);
         assert!(found[0].is_dir);
         assert!(found[0].path.ends_with("projects"));
         assert_eq!(found[0].old_size, Some(17));
         assert_eq!(
-            count(&index, "SELECT COUNT(*) FROM entries WHERE name IN ('projects','deep','app.rs','notes.txt','summary.TXT')"),
+            count(
+                &index,
+                "SELECT COUNT(*) FROM entries WHERE name IN ('projects','deep','app.rs','notes.txt','summary.TXT')"
+            ),
             0
         );
         assert_eq!(second.total_bytes, 23);
@@ -1873,10 +2137,21 @@ mod tests {
         tree.write("photo.PNG/inside.txt", 4);
         let second = scan(&mut index, &tree.0).unwrap();
 
-        assert_eq!(second.changes, ChangeCounts { added: 1, removed: 1, modified: 0 });
+        assert_eq!(
+            second.changes,
+            ChangeCounts {
+                added: 1,
+                removed: 1,
+                modified: 0
+            }
+        );
         let found = changes(&index, &second);
         assert!(found.iter().any(|c| c.kind == Kind::Removed && !c.is_dir));
-        assert!(found.iter().any(|c| c.kind == Kind::Added && c.is_dir && c.new_size == Some(4)));
+        assert!(
+            found
+                .iter()
+                .any(|c| c.kind == Kind::Added && c.is_dir && c.new_size == Some(4))
+        );
     }
 
     #[test]
@@ -1906,13 +2181,29 @@ mod tests {
         ));
 
         // photo.PNG is still in the index, nothing from the cancelled run was kept.
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'photo.PNG'"), 1);
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'burst'"), 0);
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM entries WHERE name = 'photo.PNG'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'burst'"),
+            0
+        );
         assert_eq!(count(&index, "SELECT COUNT(*) FROM changes"), 1);
 
         // A later full run still sees the right differences.
         let after = scan(&mut index, &tree.0).unwrap();
-        assert_eq!(after.changes, ChangeCounts { added: 1, removed: 1, modified: 0 });
+        assert_eq!(
+            after.changes,
+            ChangeCounts {
+                added: 1,
+                removed: 1,
+                modified: 0
+            }
+        );
     }
 
     #[test]
@@ -1952,7 +2243,10 @@ mod tests {
 
         for number in 0..80 {
             match number % 4 {
-                0 => std::fs::remove_file(tree.0.join(format!("bulk/d{}/f{number}.dat", number % 9))).unwrap(),
+                0 => {
+                    std::fs::remove_file(tree.0.join(format!("bulk/d{}/f{number}.dat", number % 9)))
+                        .unwrap()
+                }
                 1 => tree.write(&format!("bulk/d{}/f{number}.dat", number % 9), 500),
                 2 => tree.write(&format!("bulk/new{}/g{number}.dat", number % 3), 3),
                 _ => {}
@@ -1977,7 +2271,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(a.changes, b.changes);
-        assert_eq!((a.files, a.dirs, a.total_bytes), (b.files, b.dirs, b.total_bytes));
+        assert_eq!(
+            (a.files, a.dirs, a.total_bytes),
+            (b.files, b.dirs, b.total_bytes)
+        );
         assert_eq!(changes(&serial, &a), changes(&parallel, &b));
         assert_eq!(a.changes.removed, 20);
     }
@@ -2001,8 +2298,15 @@ mod tests {
             return; // running as root: permissions are not enforced here
         }
         assert_eq!(second.skipped_dirs, 1);
-        assert_eq!(second.changes, ChangeCounts::default(), "unreadable is not removed");
-        assert_eq!(count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'app.rs'"), 1);
+        assert_eq!(
+            second.changes,
+            ChangeCounts::default(),
+            "unreadable is not removed"
+        );
+        assert_eq!(
+            count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'app.rs'"),
+            1
+        );
         assert_eq!(subtree(&index, "projects"), (17, 3));
         assert_eq!((second.files, second.total_bytes), (5, 40));
     }

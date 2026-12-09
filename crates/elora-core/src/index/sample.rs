@@ -13,13 +13,13 @@
 
 use std::path::Path;
 
-use super::queries::PathResolver;
 use super::Index;
+use super::queries::PathResolver;
+use crate::Result;
 use crate::device_error::classify_io;
 use crate::device_watch::DeviceWatch;
 use crate::fs::FileKind;
 use crate::volume::VolumeId;
-use crate::Result;
 
 /// How many stored files are checked.
 pub const SAMPLE_SIZE: usize = 20;
@@ -67,8 +67,16 @@ impl SampleCheck {
 
 impl Index {
     /// Checks the indexed files of every root of a volume against the mounted volume.
-    pub fn verify_volume_sample(&self, volume: VolumeId, mount_point: &Path) -> Result<SampleCheck> {
-        let roots: Vec<i64> = self.roots_of_volume(volume)?.into_iter().map(|root| root.id).collect();
+    pub fn verify_volume_sample(
+        &self,
+        volume: VolumeId,
+        mount_point: &Path,
+    ) -> Result<SampleCheck> {
+        let roots: Vec<i64> = self
+            .roots_of_volume(volume)?
+            .into_iter()
+            .map(|root| root.id)
+            .collect();
         self.verify_sample(&roots, mount_point)
     }
 
@@ -110,7 +118,9 @@ impl Index {
         }
         let placeholders = vec!["?"; root_ids.len()].join(",");
         let count: i64 = self.connection().query_row(
-            &format!("SELECT COUNT(*) FROM entries WHERE is_dir = 0 AND root_id IN ({placeholders})"),
+            &format!(
+                "SELECT COUNT(*) FROM entries WHERE is_dir = 0 AND root_id IN ({placeholders})"
+            ),
             rusqlite::params_from_iter(root_ids),
             |row| row.get(0),
         )?;
@@ -151,7 +161,9 @@ impl Index {
                     continue;
                 }
             };
-            if metadata.kind == FileKind::File && i64::try_from(metadata.len).is_ok_and(|len| len == size) {
+            if metadata.kind == FileKind::File
+                && i64::try_from(metadata.len).is_ok_and(|len| len == size)
+            {
                 matched += 1;
             }
         }
@@ -166,15 +178,45 @@ mod tests {
     #[test]
     fn classification_thresholds() {
         assert_eq!(SampleCheck::classify(0, 0), SampleCheck::NoSample);
-        assert!(matches!(SampleCheck::classify(20, 20), SampleCheck::Confirmed { .. }));
-        assert!(matches!(SampleCheck::classify(20, 4), SampleCheck::Confirmed { .. }), "a fifth is enough");
-        assert!(matches!(SampleCheck::classify(20, 3), SampleCheck::Mismatch { .. }));
-        assert!(matches!(SampleCheck::classify(20, 0), SampleCheck::Mismatch { .. }));
-        assert!(matches!(SampleCheck::classify(5, 1), SampleCheck::Confirmed { .. }));
-        assert!(matches!(SampleCheck::classify(5, 0), SampleCheck::Mismatch { .. }));
-        assert!(matches!(SampleCheck::classify(3, 0), SampleCheck::Mismatch { .. }));
-        assert!(matches!(SampleCheck::classify(2, 0), SampleCheck::Inconclusive { .. }));
-        assert!(matches!(SampleCheck::classify(1, 0), SampleCheck::Inconclusive { .. }));
-        assert!(matches!(SampleCheck::classify(1, 1), SampleCheck::Confirmed { .. }));
+        assert!(matches!(
+            SampleCheck::classify(20, 20),
+            SampleCheck::Confirmed { .. }
+        ));
+        assert!(
+            matches!(SampleCheck::classify(20, 4), SampleCheck::Confirmed { .. }),
+            "a fifth is enough"
+        );
+        assert!(matches!(
+            SampleCheck::classify(20, 3),
+            SampleCheck::Mismatch { .. }
+        ));
+        assert!(matches!(
+            SampleCheck::classify(20, 0),
+            SampleCheck::Mismatch { .. }
+        ));
+        assert!(matches!(
+            SampleCheck::classify(5, 1),
+            SampleCheck::Confirmed { .. }
+        ));
+        assert!(matches!(
+            SampleCheck::classify(5, 0),
+            SampleCheck::Mismatch { .. }
+        ));
+        assert!(matches!(
+            SampleCheck::classify(3, 0),
+            SampleCheck::Mismatch { .. }
+        ));
+        assert!(matches!(
+            SampleCheck::classify(2, 0),
+            SampleCheck::Inconclusive { .. }
+        ));
+        assert!(matches!(
+            SampleCheck::classify(1, 0),
+            SampleCheck::Inconclusive { .. }
+        ));
+        assert!(matches!(
+            SampleCheck::classify(1, 1),
+            SampleCheck::Confirmed { .. }
+        ));
     }
 }

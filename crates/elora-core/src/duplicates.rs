@@ -122,7 +122,10 @@ pub struct DuplicateReport {
 
 impl DuplicateReport {
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.groups.iter().map(DuplicateGroup::reclaimable_bytes).sum()
+        self.groups
+            .iter()
+            .map(DuplicateGroup::reclaimable_bytes)
+            .sum()
     }
 }
 
@@ -238,7 +241,10 @@ impl Index {
         // Hard-link detection, only for the survivors of the quick hash.
         let survivors = by_path(
             &candidates,
-            quick_groups.iter().flat_map(|(_, members)| members.iter().copied()).collect(),
+            quick_groups
+                .iter()
+                .flat_map(|(_, members)| members.iter().copied())
+                .collect(),
         );
         let file_ids = run_parallel(
             &survivors,
@@ -308,7 +314,10 @@ impl Index {
             stats.full_hashed += 1;
             match outcome {
                 Outcome::Hashed { hash, .. } => {
-                    confirmed.entry((candidates[index].size, *hash)).or_default().push(index);
+                    confirmed
+                        .entry((candidates[index].size, *hash))
+                        .or_default()
+                        .push(index);
                 }
                 Outcome::Unreadable(reason) => {
                     stats.unreadable += 1;
@@ -335,7 +344,12 @@ impl Index {
                     .map(|index| {
                         let mut also_linked: Vec<PathBuf> = aliases_of
                             .get(&index)
-                            .map(|aliases| aliases.iter().map(|&a| candidates[a].path.clone()).collect())
+                            .map(|aliases| {
+                                aliases
+                                    .iter()
+                                    .map(|&a| candidates[a].path.clone())
+                                    .collect()
+                            })
                             .unwrap_or_default();
                         also_linked.sort();
                         DuplicateFile {
@@ -359,7 +373,11 @@ impl Index {
                 .then(b.size.cmp(&a.size))
                 .then_with(|| a.files[0].path.cmp(&b.files[0].path))
         });
-        Ok(DuplicateReport { groups, stats, skipped })
+        Ok(DuplicateReport {
+            groups,
+            stats,
+            skipped,
+        })
     }
 
     /// Stage 1: files whose size is shared with at least one other file.
@@ -441,7 +459,13 @@ fn run_parallel<T: Send>(
     work: impl Fn(&usize, &mut [u8]) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
     let total = jobs.len() as u64;
-    report(progress, stage, 0, total, bytes_read.load(Ordering::Relaxed));
+    report(
+        progress,
+        stage,
+        0,
+        total,
+        bytes_read.load(Ordering::Relaxed),
+    );
     if jobs.is_empty() {
         return Ok(Vec::new());
     }
@@ -483,7 +507,8 @@ fn run_parallel<T: Send>(
                 Ok(Ok(local)) => all.extend(local),
                 Ok(Err(error)) => first_error = first_error.or(Some(error)),
                 Err(_) => {
-                    first_error = first_error.or(Some(Error::System("hashing thread panicked".into())));
+                    first_error =
+                        first_error.or(Some(Error::System("hashing thread panicked".into())));
                 }
             }
         }
@@ -493,7 +518,13 @@ fn run_parallel<T: Send>(
         }
     });
     let mut collected = collected?;
-    report(progress, stage, total, total, bytes_read.load(Ordering::Relaxed));
+    report(
+        progress,
+        stage,
+        total,
+        total,
+        bytes_read.load(Ordering::Relaxed),
+    );
     collected.sort_by_key(|(position, _)| *position);
     Ok(collected.into_iter().map(|(_, outcome)| outcome).collect())
 }
@@ -524,8 +555,13 @@ fn feed(
 }
 
 /// Opens the file and checks that it still has the indexed size.
-fn open_checked(fs: &dyn Fs, candidate: &Candidate) -> std::result::Result<Box<dyn FsFile>, Outcome> {
-    let file = fs.open(&candidate.path).map_err(|error| Outcome::Unreadable(error.to_string()))?;
+fn open_checked(
+    fs: &dyn Fs,
+    candidate: &Candidate,
+) -> std::result::Result<Box<dyn FsFile>, Outcome> {
+    let file = fs
+        .open(&candidate.path)
+        .map_err(|error| Outcome::Unreadable(error.to_string()))?;
     match file.metadata() {
         Ok(metadata) if metadata.len == candidate.size => Ok(file),
         Ok(_) => Err(Outcome::Changed),
@@ -587,7 +623,14 @@ fn full_hash(
         Err(outcome) => return Ok(outcome),
     };
     let mut hasher = blake3::Hasher::new();
-    let result = feed(&mut file, &mut hasher, candidate.size, buffer, bytes_read, cancel);
+    let result = feed(
+        &mut file,
+        &mut hasher,
+        candidate.size,
+        buffer,
+        bytes_read,
+        cancel,
+    );
     finish(result, &hasher, true)
 }
 
@@ -608,7 +651,10 @@ mod tests {
             let path = std::env::temp_dir().join(format!(
                 "elora-dup-{label}-{}-{}",
                 std::process::id(),
-                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
             ));
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
@@ -648,12 +694,21 @@ mod tests {
     }
 
     fn options(min_size: u64) -> DuplicateOptions {
-        DuplicateOptions { min_size, threads: 0 }
+        DuplicateOptions {
+            min_size,
+            threads: 0,
+        }
     }
 
     fn find(index: &Index, lease: &VolumeLease, root: i64, min_size: u64) -> DuplicateReport {
         index
-            .find_duplicates(lease, root, &options(min_size), &NoProgress, &CancelToken::new())
+            .find_duplicates(
+                lease,
+                root,
+                &options(min_size),
+                &NoProgress,
+                &CancelToken::new(),
+            )
             .unwrap()
     }
 
@@ -661,7 +716,13 @@ mod tests {
         group
             .files
             .iter()
-            .map(|file| file.path.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"))
+            .map(|file| {
+                file.path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
             .collect()
     }
 
@@ -697,9 +758,15 @@ mod tests {
         assert_eq!(report.groups.len(), 2, "{:?}", report.groups);
         // largest reclaimable first: 3 x 100000 -> 200000, then 2 x 1000 -> 1000
         assert_eq!(report.groups[0].size, 100_000);
-        assert_eq!(names(&report.groups[0], &tree.0), ["a/big.bin", "b/big_copy.bin", "c/big_copy2.bin"]);
+        assert_eq!(
+            names(&report.groups[0], &tree.0),
+            ["a/big.bin", "b/big_copy.bin", "c/big_copy2.bin"]
+        );
         assert_eq!(report.groups[0].reclaimable_bytes(), 200_000);
-        assert_eq!(names(&report.groups[1], &tree.0), ["a/small1.txt", "b/small2.txt"]);
+        assert_eq!(
+            names(&report.groups[1], &tree.0),
+            ["a/small1.txt", "b/small2.txt"]
+        );
         assert_eq!(report.reclaimable_bytes(), 201_000);
         assert_eq!(report.groups[0].hash.len(), 64);
         assert_eq!(report.stats.candidates, 9 - 1); // everything except unique.dat
@@ -718,7 +785,10 @@ mod tests {
         let (index, root, lease) = scanned(&tree);
         let report = find(&index, &lease, root, 1);
         assert!(report.groups.is_empty());
-        assert_eq!(report.stats.full_hashed, 2, "the quick hash cannot tell them apart");
+        assert_eq!(
+            report.stats.full_hashed, 2,
+            "the quick hash cannot tell them apart"
+        );
     }
 
     #[test]
@@ -770,7 +840,16 @@ mod tests {
         let (index, root, lease) = scanned(&tree);
         let run = |threads| {
             index
-                .find_duplicates(&lease, root, &DuplicateOptions { min_size: 1, threads }, &NoProgress, &CancelToken::new())
+                .find_duplicates(
+                    &lease,
+                    root,
+                    &DuplicateOptions {
+                        min_size: 1,
+                        threads,
+                    },
+                    &NoProgress,
+                    &CancelToken::new(),
+                )
                 .unwrap()
         };
         let serial = run(1);
@@ -808,9 +887,17 @@ mod tests {
 
         let events = events.lock().unwrap();
         assert_eq!(events.first().unwrap().stage, DuplicateStage::Collecting);
-        let last_quick = events.iter().rev().find(|e| e.stage == DuplicateStage::QuickHash).unwrap();
+        let last_quick = events
+            .iter()
+            .rev()
+            .find(|e| e.stage == DuplicateStage::QuickHash)
+            .unwrap();
         assert_eq!((last_quick.files_done, last_quick.files_total), (2, 2));
-        let last_full = events.iter().rev().find(|e| e.stage == DuplicateStage::FullHash).unwrap();
+        let last_full = events
+            .iter()
+            .rev()
+            .find(|e| e.stage == DuplicateStage::FullHash)
+            .unwrap();
         assert_eq!((last_full.files_done, last_full.files_total), (2, 2));
         assert_eq!(report.stats.bytes_read, 2 * (2 * SAMPLE) + 2 * 30_000);
     }
@@ -821,13 +908,25 @@ mod tests {
         let data = content(1, 10_000);
         tree.write("old.bin", &data);
         tree.write("new.bin", &data);
-        let file = std::fs::OpenOptions::new().write(true).open(tree.path("old.bin")).unwrap();
-        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(tree.path("old.bin"))
+            .unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
         drop(file);
         let (index, root, lease) = scanned(&tree);
         let report = find(&index, &lease, root, 1);
-        let old = report.groups[0].files.iter().find(|f| f.path.ends_with("old.bin")).unwrap();
-        let new = report.groups[0].files.iter().find(|f| f.path.ends_with("new.bin")).unwrap();
+        let old = report.groups[0]
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("old.bin"))
+            .unwrap();
+        let new = report.groups[0]
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("new.bin"))
+            .unwrap();
         assert_eq!(old.modified, Some(1_000_000_000));
         assert!(new.modified.unwrap() > old.modified.unwrap());
     }
@@ -848,13 +947,35 @@ mod tests {
 
         assert_eq!(report.groups.len(), 1);
         let group = &report.groups[0];
-        assert_eq!(group.files.len(), 2, "two physical copies: the linked file and the copy");
+        assert_eq!(
+            group.files.len(),
+            2,
+            "two physical copies: the linked file and the copy"
+        );
         assert_eq!(group.reclaimable_bytes(), 50_000, "not 100_000 or 150_000");
-        let linked = group.files.iter().find(|f| f.path.ends_with("a/orig.bin")).unwrap();
+        let linked = group
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("a/orig.bin"))
+            .unwrap();
         assert_eq!(linked.also_linked.len(), 2);
-        assert!(linked.also_linked.iter().any(|p| p.ends_with("b/link1.bin")));
-        assert!(linked.also_linked.iter().any(|p| p.ends_with("c/link2.bin")));
-        let single = group.files.iter().find(|f| f.path.ends_with("d/copy.bin")).unwrap();
+        assert!(
+            linked
+                .also_linked
+                .iter()
+                .any(|p| p.ends_with("b/link1.bin"))
+        );
+        assert!(
+            linked
+                .also_linked
+                .iter()
+                .any(|p| p.ends_with("c/link2.bin"))
+        );
+        let single = group
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("d/copy.bin"))
+            .unwrap();
         assert!(single.also_linked.is_empty());
 
         assert_eq!(report.stats.candidates, 4);
@@ -889,7 +1010,10 @@ mod tests {
         assert_eq!(report.groups.len(), 1);
         assert_eq!(report.groups[0].files.len(), 2);
         assert_eq!(report.groups[0].reclaimable_bytes(), 3000);
-        assert_eq!(report.stats.full_hashed, 0, "files up to 8 KiB are complete after the quick hash");
+        assert_eq!(
+            report.stats.full_hashed, 0,
+            "files up to 8 KiB are complete after the quick hash"
+        );
     }
 
     #[test]
@@ -906,9 +1030,17 @@ mod tests {
         let report = find(&index, &lease, root, 1);
         assert_eq!(report.groups.len(), 1);
         assert_eq!(report.skipped.len(), 2);
-        let gone = report.skipped.iter().find(|(p, _)| p.ends_with("gone.bin")).unwrap();
+        let gone = report
+            .skipped
+            .iter()
+            .find(|(p, _)| p.ends_with("gone.bin"))
+            .unwrap();
         assert!(!gone.1.is_empty());
-        let grown = report.skipped.iter().find(|(p, _)| p.ends_with("grown.bin")).unwrap();
+        let grown = report
+            .skipped
+            .iter()
+            .find(|(p, _)| p.ends_with("grown.bin"))
+            .unwrap();
         assert!(grown.1.contains("size differs"));
     }
 }

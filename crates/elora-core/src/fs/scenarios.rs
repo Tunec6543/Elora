@@ -84,7 +84,10 @@ impl Rig {
     }
 
     fn count(&self, sql: &str) -> i64 {
-        self.index.connection().query_row(sql, [], |row| row.get(0)).unwrap()
+        self.index
+            .connection()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
     }
 }
 
@@ -99,10 +102,17 @@ fn put_sample_tree(rig: &Rig) {
 }
 
 fn slashed(path: &Path, base: &Path) -> String {
-    path.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/")
+    path.strip_prefix(base)
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
-type Normalized = (Vec<(u64, String, Vec<(String, Vec<String>)>)>, DuplicateStats, Vec<(String, String)>);
+type Normalized = (
+    Vec<(u64, String, Vec<(String, Vec<String>)>)>,
+    DuplicateStats,
+    Vec<(String, String)>,
+);
 
 /// A duplicate report with paths made relative to `base`, for comparing two volumes.
 fn normalize(report: &DuplicateReport, base: &Path) -> Normalized {
@@ -114,7 +124,11 @@ fn normalize(report: &DuplicateReport, base: &Path) -> Normalized {
                 .files
                 .iter()
                 .map(|file| {
-                    let linked = file.also_linked.iter().map(|path| slashed(path, base)).collect();
+                    let linked = file
+                        .also_linked
+                        .iter()
+                        .map(|path| slashed(path, base))
+                        .collect();
                     (slashed(&file.path, base), linked)
                 })
                 .collect();
@@ -130,12 +144,21 @@ fn normalize(report: &DuplicateReport, base: &Path) -> Normalized {
 }
 
 fn duplicate_options() -> DuplicateOptions {
-    DuplicateOptions { min_size: 1, threads: 2 }
+    DuplicateOptions {
+        min_size: 1,
+        threads: 2,
+    }
 }
 
 fn find_duplicates(rig: &Rig, root_id: i64) -> DuplicateReport {
     rig.index
-        .find_duplicates(&rig.lease(), root_id, &duplicate_options(), &NoProgress, &CancelToken::new())
+        .find_duplicates(
+            &rig.lease(),
+            root_id,
+            &duplicate_options(),
+            &NoProgress,
+            &CancelToken::new(),
+        )
         .unwrap()
 }
 
@@ -231,11 +254,20 @@ fn a_duplicate_search_over_the_fake_gives_the_same_report_as_over_the_real_files
         )
         .unwrap();
     let real_report = real_index
-        .find_duplicates(&lease, real_summary.root_id, &duplicate_options(), &NoProgress, &CancelToken::new())
+        .find_duplicates(
+            &lease,
+            real_summary.root_id,
+            &duplicate_options(),
+            &NoProgress,
+            &CancelToken::new(),
+        )
         .unwrap();
 
     assert!(!fake_report.groups.is_empty());
-    assert_eq!(normalize(&fake_report, &rig.mount), normalize(&real_report, &dir.0));
+    assert_eq!(
+        normalize(&fake_report, &rig.mount),
+        normalize(&real_report, &dir.0)
+    );
 }
 
 #[test]
@@ -246,10 +278,18 @@ fn a_rescan_over_the_fake_reports_added_modified_and_removed_files() {
 
     rig.fs.remove(rig.mount.join(".hidden"));
     rig.put_sized("new.txt", 4);
-    rig.fs.write_at(rig.mount.join("photo.PNG"), &[0_u8; 21], 1_800_000_000);
+    rig.fs
+        .write_at(rig.mount.join("photo.PNG"), &[0_u8; 21], 1_800_000_000);
     let second = rig.scan().unwrap();
 
-    assert_eq!(second.changes, ChangeCounts { added: 1, removed: 1, modified: 1 });
+    assert_eq!(
+        second.changes,
+        ChangeCounts {
+            added: 1,
+            removed: 1,
+            modified: 1
+        }
+    );
     assert_eq!((second.files, second.total_bytes), (5, 40 - 3 + 4 + 1));
 }
 
@@ -269,8 +309,14 @@ fn symbolic_links_and_junctions_are_neither_followed_nor_counted() {
     assert_eq!(summary.files, 5);
     assert_eq!(summary.dirs, 4);
     assert_eq!(summary.total_bytes, 40);
-    assert_eq!(rig.count("SELECT COUNT(*) FROM entries WHERE name LIKE 'link_to%' OR name = 'junction'"), 0);
-    assert_eq!(rig.count("SELECT COUNT(*) FROM entries WHERE name = 'behind.bin'"), 0);
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM entries WHERE name LIKE 'link_to%' OR name = 'junction'"),
+        0
+    );
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM entries WHERE name = 'behind.bin'"),
+        0
+    );
 }
 
 #[test]
@@ -278,8 +324,11 @@ fn an_unreadable_directory_is_counted_and_reported_with_its_path() {
     let mut rig = Rig::new();
     put_sample_tree(&rig);
     rig.put_sized("locked/secret.txt", 1);
-    rig.fs
-        .inject(Rule::fail(ErrorSpec::ACCESS_DENIED).op(Op::ReadDir).under(rig.mount.join("locked")));
+    rig.fs.inject(
+        Rule::fail(ErrorSpec::ACCESS_DENIED)
+            .op(Op::ReadDir)
+            .under(rig.mount.join("locked")),
+    );
 
     let summary = rig.scan().unwrap();
     assert_eq!(summary.skipped_dirs, 1);
@@ -294,13 +343,23 @@ fn an_unreadable_directory_keeps_its_stored_rows_and_totals_on_a_rescan() {
     put_sample_tree(&rig);
     rig.scan().unwrap();
 
-    rig.fs
-        .inject(Rule::fail(ErrorSpec::ACCESS_DENIED).op(Op::ReadDir).under(rig.mount.join("projects")));
+    rig.fs.inject(
+        Rule::fail(ErrorSpec::ACCESS_DENIED)
+            .op(Op::ReadDir)
+            .under(rig.mount.join("projects")),
+    );
     let second = rig.scan().unwrap();
 
     assert_eq!(second.skipped_dirs, 1);
-    assert_eq!(second.changes, ChangeCounts::default(), "unreadable is not removed");
-    assert_eq!(rig.count("SELECT COUNT(*) FROM entries WHERE name = 'app.rs'"), 1);
+    assert_eq!(
+        second.changes,
+        ChangeCounts::default(),
+        "unreadable is not removed"
+    );
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM entries WHERE name = 'app.rs'"),
+        1
+    );
     assert_eq!((second.files, second.total_bytes), (5, 40));
 }
 
@@ -310,7 +369,10 @@ fn an_unreadable_directory_keeps_its_stored_rows_and_totals_on_a_rescan() {
 fn hard_links_are_merged_and_not_counted_as_reclaimable() {
     let mut rig = Rig::new();
     rig.put("a/original.bin", &[7; 3000]);
-    rig.fs.hard_link(rig.mount.join("a/original.bin"), rig.mount.join("b/link.bin"));
+    rig.fs.hard_link(
+        rig.mount.join("a/original.bin"),
+        rig.mount.join("b/link.bin"),
+    );
     rig.put("c/copy.bin", &[7; 3000]);
     let summary = rig.scan().unwrap();
 
@@ -320,7 +382,11 @@ fn hard_links_are_merged_and_not_counted_as_reclaimable() {
     assert_eq!(group.files.len(), 2, "two physical copies");
     assert_eq!(slashed(&group.files[0].path, &rig.mount), "a/original.bin");
     assert_eq!(
-        group.files[0].also_linked.iter().map(|path| slashed(path, &rig.mount)).collect::<Vec<_>>(),
+        group.files[0]
+            .also_linked
+            .iter()
+            .map(|path| slashed(path, &rig.mount))
+            .collect::<Vec<_>>(),
         vec!["b/link.bin"]
     );
     assert_eq!(report.stats.hard_link_aliases, 1);
@@ -334,8 +400,11 @@ fn a_file_that_cannot_be_opened_is_counted_and_listed_instead_of_grouped() {
     rig.put("b.bin", &[5; 2000]);
     rig.put("c.bin", &[5; 2000]);
     let summary = rig.scan().unwrap();
-    rig.fs
-        .inject(Rule::fail(ErrorSpec::ACCESS_DENIED).op(Op::Open).under(rig.mount.join("c.bin")));
+    rig.fs.inject(
+        Rule::fail(ErrorSpec::ACCESS_DENIED)
+            .op(Op::Open)
+            .under(rig.mount.join("c.bin")),
+    );
 
     let report = find_duplicates(&rig, summary.root_id);
     assert_eq!(report.groups.len(), 1);
@@ -363,7 +432,10 @@ fn the_sample_check_tells_a_replaced_device_from_the_indexed_one() {
     put_numbered_files(&rig, 12);
     let summary = rig.scan().unwrap();
     let volume = summary.volume_id;
-    assert!(matches!(sample_of(&rig, volume, &rig.mount), SampleCheck::Confirmed { .. }));
+    assert!(matches!(
+        sample_of(&rig, volume, &rig.mount),
+        SampleCheck::Confirmed { .. }
+    ));
 
     // Another stick appears under the same letter.
     let other = rig.fs.add_device();
@@ -377,7 +449,10 @@ fn the_sample_check_tells_a_replaced_device_from_the_indexed_one() {
     // The original comes back.
     rig.fs.unmount(&rig.mount);
     rig.fs.mount(rig.device, &rig.mount);
-    assert!(matches!(sample_of(&rig, volume, &rig.mount), SampleCheck::Confirmed { .. }));
+    assert!(matches!(
+        sample_of(&rig, volume, &rig.mount),
+        SampleCheck::Confirmed { .. }
+    ));
 }
 
 #[test]
@@ -404,7 +479,10 @@ fn a_volume_that_reappears_at_another_mount_point_is_rescanned_without_changes()
 
     assert!(!second.first_scan);
     assert_eq!(second.changes, ChangeCounts::default());
-    assert_eq!((second.files, second.total_bytes), (first.files, first.total_bytes));
+    assert_eq!(
+        (second.files, second.total_bytes),
+        (first.files, first.total_bytes)
+    );
 }
 
 // ---- a device that is pulled during a scan or a sample check (A2 step 3) ----
@@ -497,7 +575,8 @@ fn a_device_pulled_during_the_sample_check_is_a_lost_device_not_a_different_one(
     let state_before = rig.index_state();
 
     // The first `symlink_metadata` is the root check; the next ones are the sample check.
-    rig.fs.inject(Rule::disconnect(rig.device).op(Op::Metadata).skip(1));
+    rig.fs
+        .inject(Rule::disconnect(rig.device).op(Op::Metadata).skip(1));
     let error = rig.scan().unwrap_err();
 
     assert_eq!(lost_volume(error), rig.lease().volume_id.0);

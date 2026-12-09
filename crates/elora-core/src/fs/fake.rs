@@ -229,7 +229,10 @@ impl Rule {
 
     fn matches(&self, op: Op, path: &Path, call: u64) -> bool {
         self.op.is_none_or(|wanted| wanted == op)
-            && self.under.as_ref().is_none_or(|prefix| path.starts_with(prefix))
+            && self
+                .under
+                .as_ref()
+                .is_none_or(|prefix| path.starts_with(prefix))
             && call >= self.from_call
     }
 }
@@ -340,7 +343,10 @@ fn lookup<'a>(root: &'a Node, components: &[OsString]) -> Option<&'a Node> {
 }
 
 /// The children of the directory at `components`, creating missing directories on the way.
-fn ensure_dirs<'a>(root: &'a mut Node, components: &[OsString]) -> &'a mut BTreeMap<OsString, Node> {
+fn ensure_dirs<'a>(
+    root: &'a mut Node,
+    components: &[OsString],
+) -> &'a mut BTreeMap<OsString, Node> {
     let mut current = root;
     for name in components {
         let Node::Dir { children, .. } = current else {
@@ -411,7 +417,9 @@ impl FakeFs {
 
     pub(crate) fn mkdir(&self, path: impl AsRef<Path>) {
         let mut state = self.lock();
-        let (device, components) = state.resolve(path.as_ref()).expect("fake fs: path is not under a mount");
+        let (device, components) = state
+            .resolve(path.as_ref())
+            .expect("fake fs: path is not under a mount");
         ensure_dirs(&mut state.devices[device.0].root, &components);
     }
 
@@ -435,7 +443,9 @@ impl FakeFs {
     /// A second name for the data of an existing file (same file id).
     pub(crate) fn hard_link(&self, existing: impl AsRef<Path>, new: impl AsRef<Path>) {
         let mut state = self.lock();
-        let (device, components) = state.resolve(existing.as_ref()).expect("fake fs: path is not under a mount");
+        let (device, components) = state
+            .resolve(existing.as_ref())
+            .expect("fake fs: path is not under a mount");
         let Some(Node::File(data)) = lookup(&state.devices[device.0].root, &components) else {
             panic!("fake fs: hard link source is not a file");
         };
@@ -460,15 +470,23 @@ impl FakeFs {
 
     pub(crate) fn remove(&self, path: impl AsRef<Path>) {
         let mut state = self.lock();
-        let (device, components) = state.resolve(path.as_ref()).expect("fake fs: path is not under a mount");
-        let (name, parents) = components.split_last().expect("fake fs: cannot remove a mount root");
+        let (device, components) = state
+            .resolve(path.as_ref())
+            .expect("fake fs: path is not under a mount");
+        let (name, parents) = components
+            .split_last()
+            .expect("fake fs: cannot remove a mount root");
         let children = ensure_dirs(&mut state.devices[device.0].root, parents);
         children.remove(name);
     }
 
     fn insert(state: &mut State, path: &Path, node: Node) {
-        let (device, components) = state.resolve(path).expect("fake fs: path is not under a mount");
-        let (name, parents) = components.split_last().expect("fake fs: cannot replace a mount root");
+        let (device, components) = state
+            .resolve(path)
+            .expect("fake fs: path is not under a mount");
+        let (name, parents) = components
+            .split_last()
+            .expect("fake fs: cannot replace a mount root");
         let children = ensure_dirs(&mut state.devices[device.0].root, parents);
         children.insert(name.clone(), node);
     }
@@ -552,10 +570,18 @@ impl Fs for FakeFs {
                 Some(Node::Dir { children, .. }) => Ok(children
                     .iter()
                     .map(|(name, node)| {
-                        FsEntry::fixed(name.clone(), path.join(name), node.kind(), Some(node.metadata()))
+                        FsEntry::fixed(
+                            name.clone(),
+                            path.join(name),
+                            node.kind(),
+                            Some(node.metadata()),
+                        )
                     })
                     .collect::<Vec<_>>()),
-                Some(_) => Err(io::Error::new(io::ErrorKind::NotADirectory, "not a directory")),
+                Some(_) => Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "not a directory",
+                )),
                 None => Err(ErrorSpec::NOT_FOUND.to_error()),
             }
         })?;
@@ -575,10 +601,15 @@ impl Fs for FakeFs {
     }
 
     fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
-        let data = self.run(Op::Open, path, |device, components| match lookup(&device.root, components) {
-            Some(Node::File(data)) => Ok(Arc::clone(data)),
-            Some(Node::Dir { .. }) => Err(io::Error::new(io::ErrorKind::IsADirectory, "is a directory")),
-            Some(Node::Symlink) | None => Err(ErrorSpec::NOT_FOUND.to_error()),
+        let data = self.run(Op::Open, path, |device, components| {
+            match lookup(&device.root, components) {
+                Some(Node::File(data)) => Ok(Arc::clone(data)),
+                Some(Node::Dir { .. }) => Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    "is a directory",
+                )),
+                Some(Node::Symlink) | None => Err(ErrorSpec::NOT_FOUND.to_error()),
+            }
         })?;
         Ok(Box::new(FakeFile {
             fs: self.clone(),
@@ -590,10 +621,12 @@ impl Fs for FakeFs {
 
     fn file_id(&self, path: &Path) -> io::Result<FileId> {
         let device_index = self.lock().resolve(path).map_or(0, |(device, _)| device.0);
-        self.run(Op::FileId, path, |device, components| match lookup(&device.root, components) {
-            Some(Node::File(data)) => Ok(FileId::new_inode(device_index as u64, data.inode)),
-            Some(_) => Err(io::Error::new(io::ErrorKind::Unsupported, "not a file")),
-            None => Err(ErrorSpec::NOT_FOUND.to_error()),
+        self.run(Op::FileId, path, |device, components| {
+            match lookup(&device.root, components) {
+                Some(Node::File(data)) => Ok(FileId::new_inode(device_index as u64, data.inode)),
+                Some(_) => Err(io::Error::new(io::ErrorKind::Unsupported, "not a file")),
+                None => Err(ErrorSpec::NOT_FOUND.to_error()),
+            }
         })
     }
 }
@@ -634,7 +667,9 @@ impl Read for FakeFile {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.fs.run(Op::Read, &self.path, |_, _| Ok(()))?;
         let content = &self.data.content;
-        let start = usize::try_from(self.position).unwrap_or(usize::MAX).min(content.len());
+        let start = usize::try_from(self.position)
+            .unwrap_or(usize::MAX)
+            .min(content.len());
         let count = buffer.len().min(content.len() - start);
         buffer[..count].copy_from_slice(&content[start..start + count]);
         self.position += count as u64;
@@ -651,7 +686,10 @@ impl Seek for FakeFile {
             SeekFrom::Current(offset) => i128::from(self.position) + i128::from(offset),
         };
         if target < 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek before the start",
+            ));
         }
         self.position = u64::try_from(target).unwrap_or(u64::MAX);
         Ok(self.position)
@@ -675,7 +713,10 @@ mod tests {
             .unwrap()
             .map(|entry| {
                 let entry = entry.unwrap();
-                (entry.name().to_string_lossy().into_owned(), entry.file_type().unwrap())
+                (
+                    entry.name().to_string_lossy().into_owned(),
+                    entry.file_type().unwrap(),
+                )
             })
             .collect()
     }
@@ -714,14 +755,27 @@ mod tests {
         let metadata = fs.symlink_metadata(Path::new("/m/usb/a.txt")).unwrap();
         assert_eq!((metadata.kind, metadata.len), (FileKind::File, 5));
         assert!(metadata.modified.is_some());
-        assert!(fs.symlink_metadata(Path::new("/m/usb/junction")).unwrap().reparse_point);
-        assert!(!fs.symlink_metadata(Path::new("/m/usb/docs")).unwrap().reparse_point);
+        assert!(
+            fs.symlink_metadata(Path::new("/m/usb/junction"))
+                .unwrap()
+                .reparse_point
+        );
+        assert!(
+            !fs.symlink_metadata(Path::new("/m/usb/docs"))
+                .unwrap()
+                .reparse_point
+        );
         assert_eq!(
-            fs.symlink_metadata(Path::new("/m/usb/missing")).unwrap_err().kind(),
+            fs.symlink_metadata(Path::new("/m/usb/missing"))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::NotFound
         );
         // The mount root itself is a directory.
-        assert_eq!(fs.symlink_metadata(Path::new("/m/usb")).unwrap().kind, FileKind::Dir);
+        assert_eq!(
+            fs.symlink_metadata(Path::new("/m/usb")).unwrap().kind,
+            FileKind::Dir
+        );
     }
 
     #[test]
@@ -766,18 +820,25 @@ mod tests {
         fs.write("/m/inner/file.txt", b"inner");
 
         assert_eq!(read_all(&fs, "/m/inner/file.txt"), b"inner");
-        assert_eq!(names(&fs, "/m"), vec![("outer.txt".to_string(), FileKind::File)]);
+        assert_eq!(
+            names(&fs, "/m"),
+            vec![("outer.txt".to_string(), FileKind::File)]
+        );
     }
 
     #[test]
     fn a_path_outside_every_mount_is_not_found() {
         let (fs, _) = one_device("/m/usb");
         assert_eq!(
-            fs.symlink_metadata(Path::new("/elsewhere/x")).unwrap_err().kind(),
+            fs.symlink_metadata(Path::new("/elsewhere/x"))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::NotFound
         );
         assert_eq!(
-            fs.read_dir(Path::new("/elsewhere")).err().map(|error| error.kind()),
+            fs.read_dir(Path::new("/elsewhere"))
+                .err()
+                .map(|error| error.kind()),
             Some(io::ErrorKind::NotFound)
         );
     }
@@ -804,7 +865,10 @@ mod tests {
         fs.mount(other, "/m/e");
         fs.write("/m/e/theirs.txt", b"theirs");
 
-        assert_eq!(names(&fs, "/m/e"), vec![("theirs.txt".to_string(), FileKind::File)]);
+        assert_eq!(
+            names(&fs, "/m/e"),
+            vec![("theirs.txt".to_string(), FileKind::File)]
+        );
     }
 
     #[test]
@@ -844,13 +908,24 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_can_target_one_operation_and_path_prefix_skip_matches_and_fire_a_limited_number_of_times() {
+    fn a_rule_can_target_one_operation_and_path_prefix_skip_matches_and_fire_a_limited_number_of_times()
+     {
         let (fs, _) = one_device("/m/usb");
         fs.write("/m/usb/locked/a", b"1");
         fs.write("/m/usb/open/b", b"2");
-        fs.inject(Rule::fail(ErrorSpec::ACCESS_DENIED).op(Op::ReadDir).under("/m/usb/locked").skip(1).times(2));
+        fs.inject(
+            Rule::fail(ErrorSpec::ACCESS_DENIED)
+                .op(Op::ReadDir)
+                .under("/m/usb/locked")
+                .skip(1)
+                .times(2),
+        );
 
-        let list = |path: &str| fs.read_dir(Path::new(path)).map(|_| ()).map_err(|error| error.kind());
+        let list = |path: &str| {
+            fs.read_dir(Path::new(path))
+                .map(|_| ())
+                .map_err(|error| error.kind())
+        };
         assert_eq!(list("/m/usb/open"), Ok(())); // other path
         assert_eq!(list("/m/usb/locked"), Ok(())); // first match skipped
         assert_eq!(list("/m/usb/locked"), Err(io::ErrorKind::PermissionDenied));
@@ -868,10 +943,16 @@ mod tests {
         fs.write("/m/usb/a", b"1");
         // The file exists, yet the device reports "not found": firmware that lies.
         fs.inject(Rule::fail(ErrorSpec::NOT_FOUND).op(Op::Open));
-        assert_eq!(fs.open(Path::new("/m/usb/a")).err().unwrap().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            fs.open(Path::new("/m/usb/a")).err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
         fs.clear_rules();
         fs.inject(Rule::fail(ErrorSpec::NOT_READY).op(Op::Open));
-        assert_eq!(fs.open(Path::new("/m/usb/a")).err().unwrap().raw_os_error(), Some(21));
+        assert_eq!(
+            fs.open(Path::new("/m/usb/a")).err().unwrap().raw_os_error(),
+            Some(21)
+        );
     }
 
     #[test]
@@ -913,9 +994,18 @@ mod tests {
         for name in ["a", "b", "c"] {
             fs.write(format!("/m/usb/{name}"), b"x");
         }
-        fs.inject(Rule::fail(ErrorSpec::IO_ERROR).op(Op::ReadDirNext).skip(1).times(1));
+        fs.inject(
+            Rule::fail(ErrorSpec::IO_ERROR)
+                .op(Op::ReadDirNext)
+                .skip(1)
+                .times(1),
+        );
 
-        let items: Vec<bool> = fs.read_dir(Path::new("/m/usb")).unwrap().map(|item| item.is_ok()).collect();
+        let items: Vec<bool> = fs
+            .read_dir(Path::new("/m/usb"))
+            .unwrap()
+            .map(|item| item.is_ok())
+            .collect();
         // The second item fails and is lost; the listing continues with the third.
         assert_eq!(items, vec![true, false, true]);
         assert_eq!(fs.count(Op::ReadDirNext), 3);
