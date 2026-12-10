@@ -1,104 +1,218 @@
-# Elora
+# ELORA
 
-## About
+### Efficient Logic Optimized Rust Architecture
 
-**Elora** is an experimental desktop file manager designed to explore a more visual and intuitive approach to working with files.
+**A modern desktop file manager focused on storage intelligence, visual clarity, and efficient file system analysis.**
 
-The project focuses on combining the performance and reliability of Rust with a clean, modern graphical interface.
+Elora is an experimental desktop application designed to make understanding and managing disk space more intuitive.
 
-Rather than treating file management as a collection of folders and paths, Elora explores a more visual way to interact with the file system.
+Built around a modular Rust architecture, Elora aims to combine native performance, reliable file system operations, and a clean, modern graphical interface.
+
+Instead of simply displaying files and folders, Elora focuses on understanding storage: how disk space is used, which files occupy the most space, how storage changes over time, and where potential cleanup opportunities exist.
+
+---
+
+## Overview
+
+Elora is built around three core principles:
+
+- **Performance** — efficient file system scanning and resource-conscious background operations.
+- **Intelligence** — local storage analysis based on file metadata, statistics, and deterministic rules.
+- **Clarity** — presenting complex storage information through an accessible visual interface.
+
+The application is designed to work locally. Storage analysis does not require cloud services or neural network models.
 
 ## Features
 
-- **Disk Overview** — visual representation of available storage devices.
-- **Storage Information** — disk capacity, media type, device name, and file system.
-- **Storage Intelligence** — on-demand background scans with per-drive space maps, extension-level space breakdowns, the largest files and folders, and shortcuts that prefill Search.
-- **Duplicate File Finder** — an explicit, cancellable scan that verifies same-sized candidates by content and shows duplicate locations and potential space savings without changing files.
-- **Local Storage Database** — SQLite-backed analysis results and periodic drive-capacity snapshots.
-- **Storage Pulse** — 24-hour, 7-day, and 30-day drive-usage trends, fill-rate indicators, category history, and growing-folder comparisons.
-- **Automatic File Labels** — classify file cards by type using their extensions.
-- **System File Icons** — resolve icons from each source path, including icons configured in Windows shortcut Properties.
-- **Flexible File Views** — switch between responsive cards and a compact list using the toolbar or Shift + Plus / Shift + Minus.
-- **Visual Interface** — a clean and minimal interface with a focus on readability.
-- **Unified Design System** — consistent surfaces, borders, spacing, and terracotta interaction states.
-- **Smooth Motion** — subtle page transitions, navigation and row hover feedback, and animated disk usage.
-- **Native Performance** — built with Rust for efficient resource usage.
-- **Background Operations** — drive scans, directory loading, duplicate checks, and file copy, move, and delete work run outside the UI thread.
-- **Adaptive Layout** — interface designed to accommodate different window sizes.
+### Storage Intelligence
+
+- **File System Indexing** — maintain a local SQLite-backed index of discovered files and directories.
+- **Parallel Scanning** — efficiently enumerate file system entries using parallel processing.
+- **Incremental Rescanning** — update the local index without rebuilding it from scratch.
+- **Scan History** — preserve information about changes between scans.
+- **Skipped File Reporting** — track files and directories that could not be processed.
+- **Duplicate Detection** — identify files with identical content through content verification.
+- **Hard Link Awareness** — account for hard-linked files when evaluating duplicate storage usage.
+
+### Storage Analysis
+
+Planned capabilities built on top of the indexed file system:
+
+- File size distribution and percentile analysis.
+- File age and modification patterns.
+- Storage growth analysis.
+- Unusual storage consumption detection.
+- Disk capacity forecasting.
+- Rule-based cleanup recommendations.
+- Estimated recoverable storage space.
+
+### User Experience
+
+The planned graphical interface focuses on:
+
+- Visual disk space representation.
+- Storage category breakdowns.
+- Interactive file browsing.
+- Clear storage recommendations.
+- Consistent navigation and responsive layouts.
+- A unified design system.
+
+---
+
+## Architecture
+
+Elora follows a modular architecture that separates file system operations, storage analysis, and graphical presentation.
+
+| Component | Responsibility |
+|:--|:--|
+| `elora-core` | File system indexing, scanning, database operations, and storage data |
+| `elora-engine` | Storage analysis, statistics, predictions, and recommendation rules |
+| Tauri | Desktop application runtime and communication between frontend and Rust |
+| React | Graphical interface and application interactions |
+| SQLite | Persistent local storage and analysis history |
+
+### Architecture Principles
+
+- Separation of responsibilities.
+- Independent core logic.
+- Local-first data processing.
+- Background execution for resource-intensive operations.
+- Incremental data updates.
+- Testable and maintainable modules.
+
+The core is designed to remain independent of the graphical interface.
 
 ## Tech Stack
 
-| Technology | Purpose                        |
-| ---------- | ------------------------------ |
-| Rust       | Core application logic         |
-| egui       | Graphical user interface       |
-| eframe     | Desktop application framework  |
-| sysinfo    | System and storage information |
-| rusqlite   | Local storage history          |
+| Technology | Purpose |
+|:--|:--|
+| Rust | Core application logic and system operations |
+| Tauri 2 | Desktop application framework |
+| React | Frontend interface |
+| TypeScript | Type-safe frontend development |
+| Tailwind CSS | Interface styling |
+| SQLite | Local database and storage history |
+
+*The technology stack reflects the target architecture. Some components are still under development.*
+
+---
 
 ## Design Philosophy
 
 Elora follows a **Soft Minimalism** design direction.
 
-Its visual identity combines:
+Its visual identity combines simplicity, subtle depth, and a restrained use of color.
+
+### Visual Principles
 
 - Clean layouts and generous spacing.
-- Soft surfaces, rounded corners and subtle shadows.
-- A restrained terracotta accent (`#BF4121`).
-- Clear visual hierarchy and readable information.
+- Rounded surfaces and subtle shadows.
+- Clear information hierarchy.
+- Consistent interaction states.
+- Smooth and unobtrusive animations.
+- Responsive interface components.
 
-The goal is to make technology feel approachable without sacrificing functionality.
+### Color Identity
+
+| Color | Hex | Role |
+|:--|:--|:--|
+| Terracotta | `#BF4121` | Primary accent |
+| White | `#FFFFFF` | Main surfaces |
+| Dark Gray | `#343434` | Secondary dark surfaces |
+| Gray | `#D9D9D9` | Neutral elements |
+| Black | `#000000` | Primary contrast |
+
+The goal is to make complex technical information feel approachable without sacrificing functionality.
+
+---
 
 ## Platform
 
-Currently, Elora targets:
+**Current target platform:**
 
 - Windows 10
 - Windows 11
 
-Other platforms are not currently supported.
+Other operating systems are not currently supported.
 
-## Development
+---
 
-Elora is currently an experimental project under active development.
+## Development Status
 
-The interface and functionality may change as the project evolves. Some concepts and design decisions are still being explored.
+<details>
+<summary><strong>Implemented — elora-core</strong></summary>
 
-## Requirements and implementation roadmap
+- Rust workspace and modular core architecture.
+- SQLite database and migrations.
+- Parallel file system scanning.
+- Persistent file system indexing.
+- Incremental rescanning.
+- File and directory change history.
+- Duplicate file detection with content verification.
+- Hard-link-aware duplicate accounting.
+- Skipped-file reporting.
+- Scan cancellation and progress tracking.
+- Automated core test suite.
 
-### Implemented
-- Navigate folder trees with back, forward, and up history.
-- Browse directories asynchronously with virtualized file rows.
-- Switch between responsive card and list layouts, using Shift + Plus and Shift + Minus shortcuts.
-- Sort folders and files by name, modification time, and size.
-- Open files with the platform default application.
-- Discover, refresh, and open local drives.
-- Display media and volume details.
-- Automatically label files as documents, images, audio, video, archives, code, or other.
-- Load each file's icon from the Windows Shell, honoring icons configured for `.lnk` shortcuts.
-- Use mouse side buttons to navigate backward and forward through folder history.
-- Search the current folder and enter paths directly.
-- Choose English or Russian; the selection is saved between launches.
-- Show or hide dotfiles and Windows hidden files from Settings.
-- Create, rename, copy, cut, and paste files or folders; confirm deletions and preserve symbolic links.
-- Responsive sidebar and adaptive disk cards.
-- Analyze connected drives in the background; review file categories, extension-level space usage, and the largest files and folders, with shortcuts that prefill Search and results persisted locally.
-- Scan for exact duplicate content in the background; review duplicate paths and estimated recoverable space without deleting files.
-- Track used/free capacity over time, compare category and major-folder sizes across analyses, and view stable, increasing, or rapid-fill indicators.
+</details>
 
-### Core requirements for a full file manager
-- Selection model: single and multi-selection, range selection, select-all, and keyboard focus.
-- File operations: drag-and-drop, overwrite prompts, operation progress, cancellation, undo, trash/recycle bin, and cross-device moves.
-- Tabs and workspaces: independent tabs, split view, recent locations, bookmarks, and remembered session state.
-- Search and organization: recursive search, filters, collections, tags, favorites, and recent files.
-- Media and previews: text/code/image/video/audio previews and thumbnails.
-- Archive support: zip creation/extraction and common archive formats.
-- Permissions and metadata: ownership, permissions, extended attributes, checksums, and properties dialogs.
-- Integrations: context-menu actions, shell launching, network locations, removable-device events, and cloud storage providers.
-- Reliability: conflict-safe background jobs, permission errors, retry logic, crash recovery, and accessible status reporting.
-- Testing: unit tests for file operations and sorting, integration tests for navigation, and UI tests for primary workflows.
-- Packaging: installers, signed releases, automatic updates, localization, and Windows accessibility support.
+<details>
+<summary><strong>In Development</strong></summary>
+
+- Scan lifecycle reliability and recovery.
+- Staged listing replay and consistency improvements.
+- Additional indexing safeguards.
+- Windows-specific validation and testing.
+
+</details>
+
+<details>
+<summary><strong>Planned</strong></summary>
+
+- `elora-engine` storage analysis.
+- Statistical storage insights.
+- Rule-based recommendations.
+- Disk usage forecasting.
+- Tauri desktop integration.
+- React and TypeScript interface.
+- Visual storage dashboard.
+- File management interface.
+- Cleanup functionality.
+- Integration testing and performance optimization.
+
+</details>
+
+### Testing
+
+The core is developed with automated testing as an important part of the development process.
+
+Latest recorded verification:
+
+- **223 tests passed**
+- 0 failed
+- `cargo test -p elora-core --locked`
+
+Additional platform-specific testing and validation are ongoing.
+
+---
+
+## Project Scope
+
+Elora is being developed as a desktop file manager with a focus on storage analysis and management.
+
+The current development scope follows the established project roadmap:
+
+1. Build and stabilize `elora-core`.
+2. Develop `elora-engine`.
+3. Integrate the Rust backend with Tauri.
+4. Implement the React desktop interface.
+5. Test, optimize, and prepare the application for release.
+
+The project is experimental, and its architecture and functionality may evolve during development.
+
+---
 
 ## License
 
 No license has been specified yet.
+
