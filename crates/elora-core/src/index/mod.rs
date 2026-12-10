@@ -1,9 +1,9 @@
-//! The SQLite index: schema, migrations and the connection owner.
+//! The SQLite index: schema, migrations and the connections.
 //!
-//! [`Index`] owns exactly one `rusqlite::Connection`. It is `Send` but not
-//! `Sync`: give it to one thread (or one actor that serializes commands).
-//! Other threads that need data send requests to that owner instead of opening
-//! their own connections.
+//! All writes go through one [`IndexWriter`] actor that owns the only write
+//! connection on its own thread. [`Index`] itself keeps a read-only WAL
+//! connection for queries, so readers see the last committed state and never
+//! block the writer. [`Index`] is `Send` but not `Sync`: give it to one thread.
 //!
 //! The database location is chosen by the application layer (for Tauri, the
 //! app data directory). By default staging is placed in a sibling `staging`
@@ -20,7 +20,7 @@ mod writer;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::fs::{Fs, RealFs};
 use crate::scan_workers::{AbandonLedger, abandon_cap};
@@ -30,20 +30,58 @@ pub use migrations::LATEST_VERSION;
 pub use queries::{Change, ChangeKind, LargeFile};
 pub(crate) use sample::Sampled;
 pub use sample::{SAMPLE_SIZE, SampleCheck};
+pub(crate) use staging::StageGuard;
 pub use staging::{
     CompletedStage, StageMetadata, StageReader, StageStore, StagedChild, StagedChildKind,
     StagedDirectory,
 };
 pub use volumes::{RootInfo, VolumeSample};
+pub(crate) use writer::IndexWriter;
 
 #[derive(Debug)]
 pub struct Index {
-    connection: Connection,
+    // Field order is the drop order: the read connection closes first, then the writer thread is
+    // joined and its connection closes, and only then is a scratch directory removed.
+    /// Read-only connection for queries (see `connection`).
+    reader: Connection,
+    /// The actor that owns the only write connection.
+    writer: IndexWriter,
     fs: Arc<dyn Fs>,
     /// Scan workers left behind in hung OS calls (see `scan_workers`).
     abandoned: Arc<AbandonLedger>,
     /// Staging storage is colocated with the application-selected index directory.
     staging_dir: PathBuf,
+    /// The private directory of an `open_in_memory` index; removed when the index is dropped.
+    _scratch: Option<ScratchDir>,
+}
+
+/// A private temporary directory holding the database, its WAL files and the staging directory of
+/// an index opened with [`Index::open_in_memory`]. Removed on drop, on Linux and on Windows alike
+/// (the connections are closed first because of the field order of [`Index`]).
+#[derive(Debug)]
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn create() -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "elora-index-scratch-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl Index {
@@ -62,38 +100,52 @@ impl Index {
         path: impl AsRef<Path>,
         staging_dir: impl AsRef<Path>,
     ) -> Result<Self> {
-        let connection = Connection::open(path)?;
-        Self::init(connection, true, staging_dir.as_ref().to_path_buf())
+        Self::init(path.as_ref(), staging_dir.as_ref().to_path_buf(), None)
     }
 
-    /// In-memory database, for tests and tooling.
+    /// A throw-away index for tests and tooling. It is a regular WAL database in a private
+    /// temporary directory (so it has the same reader/writer split as a real one), removed when
+    /// the index is dropped.
     pub fn open_in_memory() -> Result<Self> {
-        let staging_dir =
-            std::env::temp_dir().join(format!("elora-memory-staging-{}", std::process::id()));
-        Self::init(Connection::open_in_memory()?, false, staging_dir)
+        let scratch = ScratchDir::create()?;
+        let database = scratch.0.join("index.db");
+        let staging_dir = scratch.0.join("staging");
+        Self::init(&database, staging_dir, Some(scratch))
     }
 
-    fn init(mut connection: Connection, file_backed: bool, staging_dir: PathBuf) -> Result<Self> {
+    fn init(path: &Path, staging_dir: PathBuf, scratch: Option<ScratchDir>) -> Result<Self> {
+        let mut connection = Connection::open(path)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", true)?;
-        if file_backed {
-            // WAL: readers do not block the writer. NORMAL is safe with WAL
-            // (a power loss can lose the last commit, never corrupt the file).
-            let mode: String =
-                connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
-            if !mode.eq_ignore_ascii_case("wal") {
-                return Err(Error::System(format!(
-                    "could not enable WAL journal mode (got '{mode}')"
-                )));
-            }
-            connection.pragma_update(None, "synchronous", "NORMAL")?;
+        // WAL: readers do not block the writer. NORMAL is safe with WAL
+        // (a power loss can lose the last commit, never corrupt the file).
+        let mode: String =
+            connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(Error::System(format!(
+                "could not enable WAL journal mode (got '{mode}')"
+            )));
         }
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
         migrations::migrate(&mut connection)?;
+
+        // The reader is opened after the migrations, so it sees the final schema.
+        let reader = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        reader.busy_timeout(std::time::Duration::from_secs(5))?;
+        reader.pragma_update(None, "query_only", true)?;
+        let writer = IndexWriter::start(connection)?;
         Ok(Self {
-            connection,
+            reader,
+            writer,
             fs: Arc::new(RealFs),
             abandoned: AbandonLedger::new(abandon_cap()),
             staging_dir,
+            _scratch: scratch,
         })
     }
 
@@ -119,17 +171,50 @@ impl Index {
     }
 
     pub fn schema_version(&self) -> Result<u32> {
-        migrations::current_version(&self.connection)
+        migrations::current_version(&self.reader)
     }
 
-    /// Access for the modules of this crate. Not exposed publicly: all queries
-    /// live behind typed methods so the schema stays an implementation detail.
+    /// The read-only connection, for the modules of this crate. Not exposed publicly: all queries
+    /// live behind typed methods so the schema stays an implementation detail. It cannot write;
+    /// every write goes through [`Index::writer`].
     pub(crate) fn connection(&self) -> &Connection {
-        &self.connection
+        &self.reader
     }
 
-    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
-        &mut self.connection
+    /// The write actor. Clone the handle to submit work from another thread.
+    pub(crate) fn writer(&self) -> &IndexWriter {
+        &self.writer
+    }
+
+    /// Runs SQL that changes the database on the writer thread (for tests that build fixtures).
+    #[cfg(test)]
+    pub(crate) fn test_batch(&self, sql: &str) -> Result<()> {
+        let sql = sql.to_owned();
+        self.writer.call(move |connection| {
+            connection.execute_batch(&sql)?;
+            Ok(())
+        })
+    }
+
+    /// Runs one statement with parameters on the writer thread; returns the changed row count.
+    #[cfg(test)]
+    pub(crate) fn test_execute(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<usize> {
+        let sql = sql.to_owned();
+        let values = owned_values(params)?;
+        self.writer.call(move |connection| {
+            Ok(connection.execute(&sql, rusqlite::params_from_iter(values))?)
+        })
+    }
+
+    /// Runs one `INSERT` on the writer thread; returns the new row id.
+    #[cfg(test)]
+    pub(crate) fn test_insert(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<i64> {
+        let sql = sql.to_owned();
+        let values = owned_values(params)?;
+        self.writer.call(move |connection| {
+            connection.execute(&sql, rusqlite::params_from_iter(values))?;
+            Ok(connection.last_insert_rowid())
+        })
     }
 
     /// The filesystem the scanner, the duplicate finder and the sample check read.
@@ -142,6 +227,26 @@ impl Index {
     pub fn set_fs(&mut self, fs: Arc<dyn Fs>) {
         self.fs = fs;
     }
+}
+
+/// Copies borrowed SQL parameters so they can travel to the writer thread.
+#[cfg(test)]
+fn owned_values(params: &[&dyn rusqlite::ToSql]) -> Result<Vec<rusqlite::types::Value>> {
+    use rusqlite::types::{ToSqlOutput, Value, ValueRef};
+    params
+        .iter()
+        .map(|param| match param.to_sql()? {
+            ToSqlOutput::Owned(value) => Ok(value),
+            ToSqlOutput::Borrowed(value) => Ok(match value {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(integer) => Value::Integer(integer),
+                ValueRef::Real(real) => Value::Real(real),
+                ValueRef::Text(text) => Value::Text(String::from_utf8_lossy(text).into_owned()),
+                ValueRef::Blob(blob) => Value::Blob(blob.to_vec()),
+            }),
+            _ => Err(Error::System("unsupported test parameter".into())),
+        })
+        .collect()
 }
 
 /// Current time as Unix seconds.
@@ -168,6 +273,7 @@ pub fn from_sql_integer(value: i64) -> Result<u64> {
 mod tests {
     use super::migrations::{MIGRATIONS, Migration, current_version, migrate_with};
     use super::*;
+    use crate::volume::VolumeId;
     use std::path::PathBuf;
 
     struct TempDir(PathBuf);
@@ -211,10 +317,9 @@ mod tests {
 
     fn add_volume(index: &Index, id: i64) {
         index
-            .connection()
-            .execute(
+            .test_execute(
                 "INSERT OR IGNORE INTO volumes (id, confidence, first_seen_at, last_seen_at) VALUES (?1, 'weak', 0, 0)",
-                [id],
+                rusqlite::params![id],
             )
             .unwrap();
     }
@@ -223,13 +328,11 @@ mod tests {
     fn add_root(index: &Index, scope: &str) -> i64 {
         add_volume(index, 1);
         index
-            .connection()
-            .execute(
+            .test_insert(
                 "INSERT INTO roots (volume_id, relative_path, added_at) VALUES (1, ?1, 0)",
-                [scope],
+                rusqlite::params![scope],
             )
-            .unwrap();
-        index.connection().last_insert_rowid()
+            .unwrap()
     }
 
     fn add_entry(
@@ -239,12 +342,11 @@ mod tests {
         name: &str,
         is_dir: bool,
         size: i64,
-    ) -> rusqlite::Result<i64> {
-        index.connection().execute(
+    ) -> Result<i64> {
+        index.test_insert(
             "INSERT INTO entries (root_id, parent_id, name, is_dir, size) VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![root, parent, name, is_dir, size],
-        )?;
-        Ok(index.connection().last_insert_rowid())
+        )
     }
 
     #[test]
@@ -358,25 +460,21 @@ mod tests {
         let root = add_root(&index, "C:\\");
         let top = add_entry(&index, root, None, "C:\\", true, 0).unwrap();
         add_entry(&index, root, Some(top), "a.txt", false, 10).unwrap();
-        index
-            .connection()
-            .execute(
+        let scan = index
+            .test_insert(
                 "INSERT INTO scans (root_id, started_at) VALUES (?1, 0)",
-                [root],
+                rusqlite::params![root],
             )
             .unwrap();
-        let scan = index.connection().last_insert_rowid();
         index
-            .connection()
-            .execute(
+            .test_execute(
                 "INSERT INTO changes (scan_id, kind, path, is_dir) VALUES (?1, 'added', 'C:\\a.txt', 0)",
-                [scan],
+                rusqlite::params![scan],
             )
             .unwrap();
 
         index
-            .connection()
-            .execute("DELETE FROM roots WHERE id = ?1", [root])
+            .test_execute("DELETE FROM roots WHERE id = ?1", rusqlite::params![root])
             .unwrap();
 
         for table in ["entries", "scans", "changes"] {
@@ -398,8 +496,7 @@ mod tests {
         let dir = add_entry(&index, root, Some(top), "dir", true, 0).unwrap();
         add_entry(&index, root, Some(dir), "f.bin", false, 5).unwrap();
         index
-            .connection()
-            .execute("DELETE FROM entries WHERE id = ?1", [dir])
+            .test_execute("DELETE FROM entries WHERE id = ?1", rusqlite::params![dir])
             .unwrap();
         let count: i64 = index
             .connection()
@@ -426,17 +523,15 @@ mod tests {
         assert!(add_entry(&index, root, Some(top), "neg", false, -1).is_err());
         assert!(
             index
-                .connection()
-                .execute(
+                .test_execute(
                     "INSERT INTO scans (root_id, started_at, status) VALUES (?1, 0, 'bogus')",
-                    [root]
+                    rusqlite::params![root]
                 )
                 .is_err()
         );
         assert!(
             index
-                .connection()
-                .execute("INSERT INTO volume_samples (volume_id, captured_at, total_bytes, available_bytes) VALUES (1, 0, 1, -1)", [])
+                .test_execute("INSERT INTO volume_samples (volume_id, captured_at, total_bytes, available_bytes) VALUES (1, 0, 1, -1)", &[])
                 .is_err()
         );
     }
@@ -447,8 +542,7 @@ mod tests {
         add_volume(&index, 1);
         assert!(
             index
-                .connection()
-                .execute("INSERT INTO roots (volume_id, relative_path, added_at) VALUES (1, 'x', 'not a number')", [])
+                .test_execute("INSERT INTO roots (volume_id, relative_path, added_at) VALUES (1, 'x', 'not a number')", &[])
                 .is_err()
         );
     }
@@ -467,7 +561,7 @@ mod tests {
         add_volume(&index, 1);
         add_volume(&index, 2);
         let insert = |volume: i64, scope: &str| {
-            index.connection().execute(
+            index.test_execute(
                 "INSERT INTO roots (volume_id, relative_path, added_at) VALUES (?1, ?2, 0)",
                 rusqlite::params![volume, scope],
             )
@@ -480,7 +574,7 @@ mod tests {
     #[test]
     fn volume_constraints_reject_invalid_values() {
         let index = Index::open_in_memory().unwrap();
-        let insert = |sql: &str| index.connection().execute(sql, []);
+        let insert = |sql: &str| index.test_execute(sql, &[]);
         let base = "INSERT INTO volumes (strong_id, confidence, first_seen_at, last_seen_at";
         insert(&format!("{base}) VALUES ('guid-1', 'strong', 0, 0)")).unwrap();
         // the strong id is unique, but several volumes may have none
@@ -515,15 +609,13 @@ mod tests {
         let root = add_root(&index, "");
         add_entry(&index, root, None, "", true, 0).unwrap();
         index
-            .connection()
-            .execute(
+            .test_execute(
                 "INSERT INTO volume_samples (volume_id, captured_at, total_bytes, available_bytes) VALUES (1, 0, 10, 5)",
-                [],
+                &[],
             )
             .unwrap();
         index
-            .connection()
-            .execute("DELETE FROM volumes WHERE id = 1", [])
+            .test_execute("DELETE FROM volumes WHERE id = 1", &[])
             .unwrap();
         for table in ["roots", "entries", "volume_samples"] {
             let count: i64 = index
@@ -636,5 +728,147 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
             .unwrap();
         assert!(keys_on);
+    }
+
+    #[test]
+    fn the_read_connection_cannot_write() {
+        let index = Index::open_in_memory().unwrap();
+        let error = index
+            .connection()
+            .execute(
+                "INSERT INTO volumes (confidence, first_seen_at, last_seen_at) VALUES ('weak', 0, 0)",
+                [],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ReadOnly)
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn writes_go_through_the_writer_thread_and_are_visible_to_the_reader() {
+        let index = Index::open_in_memory().unwrap();
+        let caller = std::thread::current().id();
+        let writer_thread = index
+            .writer()
+            .call(|_| Ok(std::thread::current().id()))
+            .unwrap();
+        assert_ne!(caller, writer_thread);
+
+        add_volume(&index, 1);
+        index.record_volume_sample(VolumeId(1), 100, 40).unwrap();
+        let samples = index.volume_samples(VolumeId(1), 10).unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(
+            (samples[0].total_bytes, samples[0].available_bytes),
+            (100, 40)
+        );
+    }
+
+    #[test]
+    fn a_reader_sees_the_previous_state_until_the_writer_commits() {
+        let index = Index::open_in_memory().unwrap();
+        let count = |index: &Index| -> i64 {
+            index
+                .connection()
+                .query_row("SELECT COUNT(*) FROM volumes", [], |row| row.get(0))
+                .unwrap()
+        };
+        let mut seen_while_open = None;
+        index
+            .writer()
+            .call_with_events(
+                |connection, emit| {
+                    let transaction = connection.transaction()?;
+                    transaction.execute(
+                        "INSERT INTO volumes (confidence, first_seen_at, last_seen_at)
+                         VALUES ('weak', 0, 0)",
+                        [],
+                    )?;
+                    // Delivery is synchronous: the transaction stays open while the reader looks.
+                    emit(());
+                    transaction.commit()?;
+                    Ok(())
+                },
+                |()| seen_while_open = Some(count(&index)),
+            )
+            .unwrap();
+        assert_eq!(seen_while_open, Some(0), "uncommitted rows are invisible");
+        assert_eq!(count(&index), 1, "the commit is visible to the next read");
+    }
+
+    #[test]
+    fn a_rolled_back_write_leaves_no_trace_for_the_reader() {
+        let index = Index::open_in_memory().unwrap();
+        let result = index.writer().call::<(), _>(|connection| {
+            let transaction = connection.transaction()?;
+            transaction.execute(
+                "INSERT INTO volumes (confidence, first_seen_at, last_seen_at) VALUES ('weak', 0, 0)",
+                [],
+            )?;
+            Err(Error::Cancelled)
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        let count: i64 = index
+            .connection()
+            .query_row("SELECT COUNT(*) FROM volumes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn a_throw_away_index_removes_its_private_directory_when_dropped() {
+        let index = Index::open_in_memory().unwrap();
+        let scratch = index
+            .staging_dir()
+            .parent()
+            .expect("the staging directory lives inside the scratch directory")
+            .to_path_buf();
+        // Stage-like leftovers inside it must go too.
+        std::fs::create_dir_all(index.staging_dir()).unwrap();
+        std::fs::write(index.staging_dir().join("leftover.sqlite"), b"x").unwrap();
+        assert!(scratch.join("index.db").exists());
+
+        drop(index);
+
+        assert!(!scratch.exists(), "{scratch:?} must be removed");
+    }
+
+    #[test]
+    fn throw_away_indexes_are_independent() {
+        let first = Index::open_in_memory().unwrap();
+        let second = Index::open_in_memory().unwrap();
+        add_volume(&first, 1);
+        let count = |index: &Index| -> i64 {
+            index
+                .connection()
+                .query_row("SELECT COUNT(*) FROM volumes", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!((count(&first), count(&second)), (1, 0));
+        assert_ne!(first.staging_dir(), second.staging_dir());
+    }
+
+    #[test]
+    fn an_index_can_move_to_another_thread() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Index>();
+        let index = Index::open_in_memory().unwrap();
+        add_volume(&index, 1);
+        let count = std::thread::spawn(move || {
+            index
+                .connection()
+                .query_row("SELECT COUNT(*) FROM volumes", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(count, 1);
     }
 }

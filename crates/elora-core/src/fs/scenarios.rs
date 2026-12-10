@@ -492,10 +492,9 @@ impl Rig {
     fn mark_online(&self) {
         let lease = self.lease();
         self.index
-            .connection()
-            .execute(
+            .test_execute(
                 "UPDATE volumes SET online = 1 WHERE id = ?1",
-                [lease.volume_id.0],
+                rusqlite::params![lease.volume_id.0],
             )
             .unwrap();
     }
@@ -1154,7 +1153,7 @@ fn abandoned_threads_are_capped_and_a_refused_scan_writes_nothing() {
     assert_eq!((summary.files, summary.total_bytes), (5, 40));
 }
 
-// ---- the lease is validated once, just before a scan is completed (A2 step 5) ----
+// ---- the lease is validated once, before the stage is completed (A2 step 5, moved by A3.3a) ----
 
 impl Rig {
     fn scan_guarded(
@@ -1350,11 +1349,12 @@ fn the_guard_is_not_called_when_the_device_is_lost() {
 }
 
 #[test]
-fn the_guard_is_not_called_when_the_scan_is_cancelled() {
+fn a_cancellation_during_the_apply_wins_and_rolls_the_scan_back_after_the_guard_passed() {
     let mut rig = Rig::new();
     put_six_directories(&rig);
     let cancel = CancelToken::new();
     let trigger = cancel.clone();
+    // Progress is reported while the completed stage is replayed, i.e. after the guard (A3.3a).
     let sink = move |_: ScanProgress| trigger.cancel();
     let options = ScanOptions {
         threads: 1,
@@ -1364,7 +1364,7 @@ fn the_guard_is_not_called_when_the_scan_is_cancelled() {
     let calls = Cell::new(0);
     let guard = |_: &VolumeLease| {
         calls.set(calls.get() + 1);
-        LeaseVerdict::Stale
+        LeaseVerdict::Current
     };
 
     let lease = rig.lease();
@@ -1372,12 +1372,10 @@ fn the_guard_is_not_called_when_the_scan_is_cancelled() {
         .index
         .scan(&lease, Path::new(""), &options, &sink, &cancel, &guard);
 
-    assert!(
-        matches!(result, Err(Error::Cancelled)),
-        "cancellation wins over a stale verdict: {result:?}"
-    );
-    assert_eq!(calls.get(), 0);
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert_eq!(calls.get(), 1, "the guard is asked before the apply starts");
     assert_eq!(rig.last_scan().0, "cancelled");
+    assert_eq!(rig.count("SELECT COUNT(*) FROM entries"), 0);
 }
 
 #[test]

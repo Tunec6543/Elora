@@ -126,10 +126,13 @@ impl Index {
     }
 
     pub fn set_scan_policy(&self, id: VolumeId, policy: ScanPolicy) -> Result<()> {
-        let changed = self.connection().execute(
-            "UPDATE volumes SET scan_policy = ?1 WHERE id = ?2",
-            rusqlite::params![policy.storage_key(), id.0],
-        )?;
+        let key = policy.storage_key();
+        let changed = self.writer().call(move |connection| {
+            Ok(connection.execute(
+                "UPDATE volumes SET scan_policy = ?1 WHERE id = ?2",
+                rusqlite::params![key, id.0],
+            )?)
+        })?;
         if changed == 0 {
             return Err(Error::VolumeNotFound(id.0));
         }
@@ -172,18 +175,20 @@ impl Index {
     /// Forgets everything indexed for a volume (all its roots, scans and changes)
     /// but keeps the volume itself. Bumps the index generation.
     pub fn reset_volume_index(&mut self, id: VolumeId) -> Result<()> {
-        let transaction = self.connection_mut().transaction()?;
-        transaction.execute("DELETE FROM roots WHERE volume_id = ?1", [id.0])?;
-        let changed = transaction.execute(
-            "UPDATE volumes SET index_generation = index_generation + 1, last_scan_id = NULL,
-                 last_scanned_at = NULL WHERE id = ?1",
-            [id.0],
-        )?;
-        if changed == 0 {
-            return Err(Error::VolumeNotFound(id.0));
-        }
-        transaction.commit()?;
-        Ok(())
+        self.writer().call(move |connection| {
+            let transaction = connection.transaction()?;
+            transaction.execute("DELETE FROM roots WHERE volume_id = ?1", [id.0])?;
+            let changed = transaction.execute(
+                "UPDATE volumes SET index_generation = index_generation + 1, last_scan_id = NULL,
+                     last_scanned_at = NULL WHERE id = ?1",
+                [id.0],
+            )?;
+            if changed == 0 {
+                return Err(Error::VolumeNotFound(id.0));
+            }
+            transaction.commit()?;
+            Ok(())
+        })
     }
 
     /// Stores a capacity sample for the volume's history (forecasts use these).
@@ -193,17 +198,17 @@ impl Index {
         total_bytes: u64,
         available_bytes: u64,
     ) -> Result<()> {
-        self.connection().execute(
-            "INSERT INTO volume_samples (volume_id, captured_at, total_bytes, available_bytes)
-             VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![
-                id.0,
-                unix_now(),
-                to_sql_integer(total_bytes)?,
-                to_sql_integer(available_bytes)?
-            ],
-        )?;
-        Ok(())
+        let captured_at = unix_now();
+        let total = to_sql_integer(total_bytes)?;
+        let available = to_sql_integer(available_bytes)?;
+        self.writer().call(move |connection| {
+            connection.execute(
+                "INSERT INTO volume_samples (volume_id, captured_at, total_bytes, available_bytes)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![id.0, captured_at, total, available],
+            )?;
+            Ok(())
+        })
     }
 
     /// The most recent samples of a volume, oldest first.
@@ -281,50 +286,73 @@ impl Index {
         confidence: Confidence,
     ) -> Result<VolumeId> {
         let now = unix_now();
-        self.connection().execute(
-            "INSERT INTO volumes (strong_id, serial, file_system, label, total_bytes, confidence, media,
-                 read_only, scan_policy, online, last_mount_point, first_seen_at, last_seen_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?11)",
-            rusqlite::params![
-                snapshot.strong_id,
-                snapshot.serial,
-                snapshot.file_system,
-                snapshot.label,
-                to_sql_integer(snapshot.total_bytes)?,
-                confidence.storage_key(),
-                snapshot.media.storage_key(),
-                snapshot.read_only,
-                snapshot.media.default_scan_policy().storage_key(),
-                snapshot.mount_point.to_string_lossy(),
-                now
-            ],
-        )?;
-        Ok(VolumeId(self.connection().last_insert_rowid()))
+        let strong_id = snapshot.strong_id.clone();
+        let serial = snapshot.serial.clone();
+        let file_system = snapshot.file_system.clone();
+        let label = snapshot.label.clone();
+        let total = to_sql_integer(snapshot.total_bytes)?;
+        let confidence = confidence.storage_key();
+        let media = snapshot.media.storage_key();
+        let read_only = snapshot.read_only;
+        let policy = snapshot.media.default_scan_policy().storage_key();
+        let mount_point = snapshot.mount_point.to_string_lossy().into_owned();
+        self.writer().call(move |connection| {
+            connection.execute(
+                "INSERT INTO volumes (strong_id, serial, file_system, label, total_bytes, confidence, media,
+                     read_only, scan_policy, online, last_mount_point, first_seen_at, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?11)",
+                rusqlite::params![
+                    strong_id,
+                    serial,
+                    file_system,
+                    label,
+                    total,
+                    confidence,
+                    media,
+                    read_only,
+                    policy,
+                    mount_point,
+                    now
+                ],
+            )?;
+            Ok(VolumeId(connection.last_insert_rowid()))
+        })
     }
 
     /// Marks a known volume connected and refreshes what the OS reports about it.
     /// A strong id seen for the first time is stored, which upgrades the confidence.
     pub(crate) fn mark_volume_online(&self, id: VolumeId, snapshot: &VolumeSnapshot) -> Result<()> {
-        let changed = self.connection().execute(
-            "UPDATE volumes SET online = 1, last_mount_point = ?1, last_seen_at = ?2,
-                 file_system = ?3, label = ?4, total_bytes = ?5, media = ?6, read_only = ?7,
-                 serial = COALESCE(serial, ?8),
-                 strong_id = COALESCE(strong_id, ?9),
-                 confidence = CASE WHEN COALESCE(strong_id, ?9) IS NOT NULL THEN 'strong' ELSE confidence END
-             WHERE id = ?10",
-            rusqlite::params![
-                snapshot.mount_point.to_string_lossy(),
-                unix_now(),
-                snapshot.file_system,
-                snapshot.label,
-                to_sql_integer(snapshot.total_bytes)?,
-                snapshot.media.storage_key(),
-                snapshot.read_only,
-                snapshot.serial,
-                snapshot.strong_id,
-                id.0
-            ],
-        )?;
+        let mount_point = snapshot.mount_point.to_string_lossy().into_owned();
+        let now = unix_now();
+        let file_system = snapshot.file_system.clone();
+        let label = snapshot.label.clone();
+        let total = to_sql_integer(snapshot.total_bytes)?;
+        let media = snapshot.media.storage_key();
+        let read_only = snapshot.read_only;
+        let serial = snapshot.serial.clone();
+        let strong_id = snapshot.strong_id.clone();
+        let changed = self.writer().call(move |connection| {
+            Ok(connection.execute(
+                "UPDATE volumes SET online = 1, last_mount_point = ?1, last_seen_at = ?2,
+                     file_system = ?3, label = ?4, total_bytes = ?5, media = ?6, read_only = ?7,
+                     serial = COALESCE(serial, ?8),
+                     strong_id = COALESCE(strong_id, ?9),
+                     confidence = CASE WHEN COALESCE(strong_id, ?9) IS NOT NULL THEN 'strong' ELSE confidence END
+                 WHERE id = ?10",
+                rusqlite::params![
+                    mount_point,
+                    now,
+                    file_system,
+                    label,
+                    total,
+                    media,
+                    read_only,
+                    serial,
+                    strong_id,
+                    id.0
+                ],
+            )?)
+        })?;
         if changed == 0 {
             return Err(Error::VolumeNotFound(id.0));
         }
@@ -332,18 +360,22 @@ impl Index {
     }
 
     pub(crate) fn set_volume_offline(&self, id: VolumeId) -> Result<()> {
-        self.connection().execute(
-            "UPDATE volumes SET online = 0, last_seen_at = ?1 WHERE id = ?2",
-            rusqlite::params![unix_now(), id.0],
-        )?;
-        Ok(())
+        let now = unix_now();
+        self.writer().call(move |connection| {
+            connection.execute(
+                "UPDATE volumes SET online = 0, last_seen_at = ?1 WHERE id = ?2",
+                rusqlite::params![now, id.0],
+            )?;
+            Ok(())
+        })
     }
 
     /// At start-up nothing is known to be connected, whatever a crashed run left behind.
     pub(crate) fn mark_all_volumes_offline(&self) -> Result<()> {
-        self.connection()
-            .execute("UPDATE volumes SET online = 0 WHERE online = 1", [])?;
-        Ok(())
+        self.writer().call(|connection| {
+            connection.execute("UPDATE volumes SET online = 0 WHERE online = 1", [])?;
+            Ok(())
+        })
     }
 
     pub(crate) fn volume_has_files(&self, id: VolumeId) -> Result<bool> {

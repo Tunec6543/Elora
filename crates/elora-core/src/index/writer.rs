@@ -1,11 +1,12 @@
 //! Single-owner SQLite write actor.
 //!
-//! The actor owns the write connection on its dedicated thread. Callers submit
-//! short database operations and receive their typed result; the connection is
-//! never exposed to the caller. This module is introduced independently before
-//! `Index` and the scan/volume APIs are migrated to it.
+//! The actor owns the only write connection on its dedicated thread. Callers submit database
+//! operations and receive their typed result; the connection is never exposed to the caller.
+//! [`IndexWriter`] is a cheap, cloneable handle: the thread ends, and its connection closes, when
+//! the last handle is dropped. Every write of [`Index`](super::Index) goes through it.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 
@@ -21,15 +22,33 @@ enum Command {
 
 const COMMAND_QUEUE_CAPACITY: usize = 64;
 
+/// What the caller of [`IndexWriter::call_with_events`] receives from the actor thread.
+enum Message<E, T> {
+    /// An event and the channel the caller uses to say that its handler has returned.
+    Event(E, SyncSender<()>),
+    Done(Result<T>),
+}
+
 /// Serializes all write operations through one connection owned by one thread.
 ///
-/// `IndexWriter` is intentionally not `Clone`: the owning `Index` controls its
-/// lifetime, while callers borrow it to submit commands. The bounded queue
-/// applies backpressure instead of allowing an unbounded number of pending
-/// database operations.
+/// Clones share the same actor. The bounded queue applies backpressure instead of allowing an
+/// unbounded number of pending database operations.
+#[derive(Clone)]
 pub(crate) struct IndexWriter {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     sender: Option<SyncSender<Command>>,
     thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for IndexWriter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IndexWriter")
+            .finish_non_exhaustive()
+    }
 }
 
 impl IndexWriter {
@@ -57,51 +76,109 @@ impl IndexWriter {
             .map_err(Error::from)?;
 
         Ok(Self {
-            sender: Some(sender),
-            thread: Some(thread),
+            inner: Arc::new(Inner {
+                sender: Some(sender),
+                thread: Some(thread),
+            }),
         })
+    }
+
+    fn submit(&self, command: Command) -> Result<()> {
+        self.inner
+            .sender
+            .as_ref()
+            .ok_or_else(|| Error::System("index writer thread has stopped".into()))?
+            .send(command)
+            .map_err(|_| Error::System("index writer thread has stopped".into()))
     }
 
     /// Runs one operation on the actor thread and returns its typed result.
     ///
     /// The closure is `Send + 'static` because it is transferred to the actor.
     /// It receives a temporary mutable borrow of the connection; callers cannot
-    /// retain or move the connection out of the actor.
+    /// retain or move the connection out of the actor. A panic inside the operation is
+    /// turned into an error; the connection (and any open transaction guard) is unwound normally.
     pub(crate) fn call<T, F>(&self, operation: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     {
         let (response_sender, response_receiver) = mpsc::sync_channel(1);
-        let command = Command::Execute(Box::new(move |connection| {
-            let result =
-                catch_unwind(AssertUnwindSafe(|| operation(connection))).unwrap_or_else(|_| {
-                    Err(Error::System(
-                        "index writer command panicked; database connection retained".into(),
-                    ))
-                });
+        self.submit(Command::Execute(Box::new(move |connection| {
+            let result = run_guarded(|| operation(connection));
             let _ = response_sender.send(result);
-        }));
-
-        self.sender
-            .as_ref()
-            .ok_or_else(|| Error::System("index writer thread has stopped".into()))?
-            .send(command)
-            .map_err(|_| Error::System("index writer thread has stopped".into()))?;
+        })))?;
 
         response_receiver
             .recv()
             .map_err(|_| Error::System("index writer dropped a command response".into()))?
     }
+
+    /// Like [`call`](Self::call), but the operation can also emit events (progress) while it runs.
+    ///
+    /// The events are delivered to `on_event` on the *calling* thread, in order, before the result
+    /// is returned, so a caller can keep using non-`'static` sinks. Delivery is synchronous: the
+    /// operation is paused in `emit` until `on_event` has returned, exactly as if the handler had
+    /// been called on the actor thread. A handler that cancels a job therefore takes effect at the
+    /// operation's next check, and a slow handler slows the operation down.
+    pub(crate) fn call_with_events<E, T, F>(
+        &self,
+        operation: F,
+        mut on_event: impl FnMut(E),
+    ) -> Result<T>
+    where
+        E: Send + 'static,
+        T: Send + 'static,
+        F: FnOnce(&mut Connection, &(dyn Fn(E) + Sync)) -> Result<T> + Send + 'static,
+    {
+        let (message_sender, message_receiver) = mpsc::channel::<Message<E, T>>();
+        let events = message_sender.clone();
+        self.submit(Command::Execute(Box::new(move |connection| {
+            let emit = move |event: E| {
+                let (acknowledge, acknowledged) = mpsc::sync_channel::<()>(0);
+                if events.send(Message::Event(event, acknowledge)).is_ok() {
+                    let _ = acknowledged.recv();
+                }
+            };
+            let result = run_guarded(|| operation(connection, &emit));
+            let _ = message_sender.send(Message::Done(result));
+        })))?;
+
+        loop {
+            match message_receiver.recv() {
+                Ok(Message::Event(event, acknowledge)) => {
+                    on_event(event);
+                    let _ = acknowledge.send(());
+                }
+                Ok(Message::Done(result)) => return result,
+                Err(_) => {
+                    return Err(Error::System(
+                        "index writer dropped a command response".into(),
+                    ));
+                }
+            }
+        }
+    }
 }
 
-impl Drop for IndexWriter {
+fn run_guarded<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(operation)).unwrap_or_else(|_| {
+        Err(Error::System(
+            "index writer command panicked; database connection retained".into(),
+        ))
+    })
+}
+
+impl Drop for Inner {
     fn drop(&mut self) {
         // Dropping the last sender also ends the receive loop. Do not send a
         // separate shutdown command: the bounded queue may already be full.
         drop(self.sender.take());
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // A handle dropped by the actor thread itself cannot join itself.
+            if thread.thread().id() != thread::current().id() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -199,5 +276,105 @@ mod tests {
             })
             .unwrap();
         drop(writer);
+    }
+
+    #[test]
+    fn clones_share_one_actor_and_the_last_drop_closes_the_connection() {
+        let first = writer();
+        let second = first.clone();
+        let thread_of = |writer: &IndexWriter| writer.call(|_| Ok(thread::current().id())).unwrap();
+        assert_eq!(thread_of(&first), thread_of(&second));
+        drop(first);
+        // The actor is still alive for the remaining handle.
+        assert!(second.call(|_| Ok(())).is_ok());
+        drop(second);
+    }
+
+    #[test]
+    fn a_panicking_command_is_an_error_and_the_actor_survives() {
+        let writer = writer();
+        let error = writer
+            .call::<(), _>(|connection| {
+                connection.execute_batch("CREATE TABLE panic_probe (value INTEGER)")?;
+                panic!("boom");
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::System(_)), "{error:?}");
+        // The statement before the panic was executed; the actor still answers.
+        let tables: i64 = writer
+            .call(|connection| {
+                Ok(connection.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'panic_probe'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(tables, 1);
+    }
+
+    #[test]
+    fn a_panic_inside_a_transaction_rolls_it_back() {
+        let writer = writer();
+        writer
+            .call(|connection| {
+                connection.execute_batch("CREATE TABLE rollback_probe (value INTEGER)")?;
+                Ok(())
+            })
+            .unwrap();
+        let _ = writer.call::<(), _>(|connection| {
+            let transaction = connection.transaction()?;
+            transaction.execute("INSERT INTO rollback_probe VALUES (1)", [])?;
+            panic!("boom");
+        });
+        let rows: i64 = writer
+            .call(|connection| {
+                Ok(connection
+                    .query_row("SELECT COUNT(*) FROM rollback_probe", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn events_reach_the_caller_in_order_before_the_result() {
+        let writer = writer();
+        let mut seen = Vec::new();
+        let result = writer
+            .call_with_events(
+                |_, emit| {
+                    for value in 0..5_u32 {
+                        emit(value);
+                    }
+                    Ok("done")
+                },
+                |event| seen.push((event, thread::current().id())),
+            )
+            .unwrap();
+        assert_eq!(result, "done");
+        assert_eq!(
+            seen.iter().map(|(value, _)| *value).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4]
+        );
+        let caller = thread::current().id();
+        assert!(seen.iter().all(|(_, thread)| *thread == caller));
+    }
+
+    #[test]
+    fn an_error_after_events_still_arrives_with_the_events_delivered() {
+        let writer = writer();
+        let mut count = 0;
+        let error = writer
+            .call_with_events::<u8, (), _>(
+                |_, emit| {
+                    emit(1);
+                    emit(2);
+                    Err(Error::Cancelled)
+                },
+                |_| count += 1,
+            )
+            .unwrap_err();
+        assert!(matches!(error, Error::Cancelled));
+        assert_eq!(count, 2);
     }
 }

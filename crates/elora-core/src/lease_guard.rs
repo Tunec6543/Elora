@@ -1,4 +1,5 @@
-//! The caller's check of a volume lease, made once just before a scan is completed (A2, step 5).
+//! The caller's check of a volume lease, made once before a scan's stage is completed (A2 step 5;
+//! moved out of the write transaction by A3.3a).
 //!
 //! `Index::scan` holds the index exclusively while it runs, and the `VolumeRegistry` cannot be
 //! updated without that same index, so the registry cannot tell a scan that its volume went away
@@ -17,8 +18,10 @@
 //! nothing more to record; after `IdentityChanged` it resolves the volume with
 //! `VolumeRegistry::resolve_mismatch`.
 //!
-//! The guard is called once, on the scanning thread, only for a scan that has otherwise finished
-//! (a cancelled, failed or device-loss scan never reaches it). It may take as long as a probe takes.
+//! The guard is called once, on the scanning thread, only for a scan whose walk has otherwise
+//! finished (a cancelled, failed or device-loss scan never reaches it). It runs before the stage is
+//! completed and before the write transaction begins, so it may take as long as a probe takes
+//! without holding the index's write lock.
 //!
 //! Residual race: the lease can still change between the guard's answer and the commit that
 //! follows it. Closing that gap atomically is the job of the A3 writer, which can check under its
@@ -37,7 +40,7 @@ pub enum LeaseVerdict {
     IdentityChanged,
 }
 
-/// Validates the lease of a scan just before the scan is completed. See the module docs.
+/// Validates the lease of a scan before its stage is completed. See the module docs.
 pub trait ScanGuard {
     fn check(&self, lease: &VolumeLease) -> LeaseVerdict;
 }

@@ -22,6 +22,8 @@ pub use file_id::FileId;
 pub(crate) mod fake;
 #[cfg(test)]
 mod scenarios;
+#[cfg(test)]
+mod stage_cleanup;
 
 /// What an entry is. Symbolic links are reported as such, never followed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

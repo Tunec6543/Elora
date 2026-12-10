@@ -53,10 +53,12 @@ impl Index {
                     .to_string(),
             ));
         }
-        let transaction = self.connection().unchecked_transaction()?;
-        let changed = mark_interrupted(&transaction, scan_id, volume_id, reason)?;
-        transaction.commit()?;
-        Ok(changed)
+        self.writer().call(move |connection| {
+            let transaction = connection.transaction()?;
+            let changed = mark_interrupted(&transaction, scan_id, volume_id, reason)?;
+            transaction.commit()?;
+            Ok(changed)
+        })
     }
 
     /// Records that the device of a running scan was lost: like [`Index::interrupt_scan`] with
@@ -65,18 +67,23 @@ impl Index {
     /// Nothing is changed if the scan is not a running scan of `volume_id`; the index itself is
     /// never modified. `scan` calls this when it ends with `Error::DeviceLost`.
     pub fn interrupt_scan_device_lost(&self, scan_id: i64, volume_id: VolumeId) -> Result<bool> {
-        let transaction = self.connection().unchecked_transaction()?;
-        if !mark_interrupted(
-            &transaction,
-            scan_id,
-            volume_id,
-            InterruptReason::DeviceLost,
-        )? {
-            return Ok(false);
-        }
-        self.set_volume_offline(volume_id)?;
-        transaction.commit()?;
-        Ok(true)
+        self.writer().call(move |connection| {
+            let transaction = connection.transaction()?;
+            if !mark_interrupted(
+                &transaction,
+                scan_id,
+                volume_id,
+                InterruptReason::DeviceLost,
+            )? {
+                return Ok(false);
+            }
+            transaction.execute(
+                "UPDATE volumes SET online = 0, last_seen_at = ?1 WHERE id = ?2",
+                rusqlite::params![unix_now(), volume_id.0],
+            )?;
+            transaction.commit()?;
+            Ok(true)
+        })
     }
 }
 
@@ -93,9 +100,8 @@ mod tests {
         /// and one running scan (id 2).
         fn new() -> Self {
             let index = Index::open_in_memory().unwrap();
-            let connection = index.connection();
-            connection
-                .execute_batch(
+            index
+                .test_batch(
                     "INSERT INTO volumes (id, confidence, online, first_seen_at, last_seen_at, index_generation, last_scan_id)
                          VALUES (1, 'weak', 1, 0, 0, 7, 1);
                      INSERT INTO volumes (id, confidence, online, first_seen_at, last_seen_at)

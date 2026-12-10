@@ -427,11 +427,10 @@ fn legacy_volumes_are_never_matched_to_a_device() {
     let dir = TempDir::new("legacy");
     world
         .index
-        .connection()
-        .execute(
+        .test_execute(
             "INSERT INTO volumes (confidence, label, file_system, total_bytes, first_seen_at, last_seen_at)
              VALUES ('legacy', 'USB', 'exFAT', 8000000000, 0, 0)",
-            [],
+            &[],
         )
         .unwrap();
     world.probe.connect(stick(&dir));

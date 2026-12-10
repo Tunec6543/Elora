@@ -72,6 +72,82 @@ pub struct StageStore {
     completed: bool,
 }
 
+/// Owns a stage for the duration of one scan and removes its files when the scan is over.
+///
+/// The stage is deleted when the guard is dropped, whatever the way out (error, cancellation,
+/// device loss, panic), with two deliberate exceptions: [`StageGuard::finish`] deletes it right
+/// after the apply transaction committed, and [`StageGuard::retain`] keeps a *completed* stage
+/// whose apply failed for a reason that does not say the stage is worthless (a database or I/O
+/// failure). Retained stages are left to the startup sweep (A3.5); nothing replays them yet.
+///
+/// Field order matters: the store (and with it the SQLite connection) is dropped before the files
+/// are removed, because Windows refuses to delete a file that is still open.
+#[derive(Debug)]
+pub(crate) struct StageGuard {
+    store: StageStore,
+    files: StageFiles,
+}
+
+#[derive(Debug)]
+struct StageFiles {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for StageFiles {
+    fn drop(&mut self) {
+        if !self.keep {
+            remove_stage_files(&self.path);
+        }
+    }
+}
+
+impl StageGuard {
+    pub(crate) fn new(store: StageStore) -> Self {
+        let path = store.path().to_path_buf();
+        Self {
+            store,
+            files: StageFiles { path, keep: false },
+        }
+    }
+
+    /// Keeps the stage files when the guard is dropped.
+    pub(crate) fn retain(&mut self) {
+        self.files.keep = true;
+    }
+
+    /// Closes the stage and removes its files now. Call only after its data has been committed.
+    pub(crate) fn finish(self) {
+        let Self { store, files } = self;
+        drop(store);
+        drop(files);
+    }
+}
+
+impl std::ops::Deref for StageGuard {
+    type Target = StageStore;
+
+    fn deref(&self) -> &StageStore {
+        &self.store
+    }
+}
+
+impl std::ops::DerefMut for StageGuard {
+    fn deref_mut(&mut self) -> &mut StageStore {
+        &mut self.store
+    }
+}
+
+/// Best effort: a stage file that cannot be removed now is removed by the startup sweep.
+fn remove_stage_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(sidecar));
+    }
+}
+
 /// Read-only, directory-at-a-time view of a completed stage.
 #[derive(Debug)]
 pub struct StageReader {
@@ -699,5 +775,75 @@ mod tests {
         let mut directory = sample_directory();
         directory.relative_path = "../outside".into();
         assert!(stage.append_directory(&directory).is_err());
+    }
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn an_abandoned_guard_removes_an_incomplete_stage() {
+        let temp = TempDir::new();
+        {
+            let mut guard = StageGuard::new(StageStore::create(&temp.0, metadata()).unwrap());
+            guard.append_directory(&sample_directory()).unwrap();
+            assert_eq!(files_in(&temp.0).len(), 1);
+        }
+        assert!(files_in(&temp.0).is_empty());
+    }
+
+    #[test]
+    fn finish_removes_a_completed_stage() {
+        let temp = TempDir::new();
+        let mut guard = StageGuard::new(StageStore::create(&temp.0, metadata()).unwrap());
+        guard.append_directory(&root_directory()).unwrap();
+        guard.complete().unwrap();
+        assert_eq!(files_in(&temp.0).len(), 1);
+        guard.finish();
+        assert!(files_in(&temp.0).is_empty());
+    }
+
+    #[test]
+    fn a_retained_stage_survives_the_guard_and_stays_readable() {
+        let temp = TempDir::new();
+        let path = {
+            let mut guard = StageGuard::new(StageStore::create(&temp.0, metadata()).unwrap());
+            guard.append_directory(&root_directory()).unwrap();
+            guard.complete().unwrap();
+            guard.retain();
+            guard.path().to_path_buf()
+        };
+        assert!(path.exists());
+        assert_eq!(
+            StageStore::read_completed(&path).unwrap().directories.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_guard_also_removes_journal_files_next_to_the_stage() {
+        let temp = TempDir::new();
+        let guard = StageGuard::new(StageStore::create(&temp.0, metadata()).unwrap());
+        let mut sidecar = guard.path().as_os_str().to_os_string();
+        sidecar.push("-journal");
+        std::fs::write(&sidecar, b"x").unwrap();
+        drop(guard);
+        assert!(files_in(&temp.0).is_empty());
+    }
+
+    fn root_directory() -> StagedDirectory {
+        StagedDirectory {
+            token: 0,
+            relative_path: String::new(),
+            read_error: None,
+            entry_errors: 0,
+            fault_lost: false,
+            fault_suspects: 0,
+            children: Vec::new(),
+        }
     }
 }

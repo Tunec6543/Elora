@@ -33,7 +33,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{OptionalExtension, Statement, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Statement, TransactionBehavior};
 
 use crate::category::FileCategory;
 use crate::device_error::{DeviceErrorClass, classify_io};
@@ -44,8 +44,8 @@ use crate::device_watch::{
 use crate::fs::{FileKind, Fs};
 use crate::index::Sampled;
 use crate::index::{
-    Index, RootInfo, SampleCheck, StageMetadata, StageStore, StagedChild, StagedChildKind,
-    StagedDirectory, from_sql_integer, to_sql_integer, unix_now,
+    Index, RootInfo, SampleCheck, StageGuard, StageMetadata, StageStore, StagedChild,
+    StagedChildKind, StagedDirectory, from_sql_integer, to_sql_integer, unix_now,
 };
 use crate::lease_guard::{LeaseVerdict, ScanGuard};
 use crate::progress::{CancelToken, ProgressSink};
@@ -559,12 +559,13 @@ impl Index {
     /// promptly without waiting for a blocked read. A scan that could exceed the cap of abandoned
     /// workers is refused before anything is written.
     ///
-    /// `guard` validates the lease once, just before the scan is completed (see `lease_guard`): the
+    /// `guard` validates the lease once, before the stage is completed (see `lease_guard`): the
     /// caller's check, with a fresh probe of the volume, is a required argument and cannot be left
     /// out; `UncheckedLease` is the explicit bypass for tests and demos. `Stale` gives
     /// `Error::LeaseStale` and a changed device gives `Error::IdentityChanged`; in both cases the
-    /// scan transaction is rolled back, and only afterwards, in a transaction of its own, the scan row
-    /// is marked `interrupted` (`lease_stale` or `identity_changed`). The volume is not touched: after
+    /// nothing has been written to the index (the guard runs before the stage is completed and
+    /// never inside a write transaction), and the scan row is marked `interrupted` (`lease_stale` or
+    /// `identity_changed`) in a transaction of its own. The volume is not touched: after
     /// `LeaseStale` the caller has nothing more to record, after `IdentityChanged` it uses
     /// `VolumeRegistry::resolve_mismatch`. The lease can still change between the guard's answer and
     /// the commit; closing that gap atomically is up to the A3 writer.
@@ -685,10 +686,13 @@ impl Index {
                     } else {
                         "failed"
                     };
-                    let _ = self.connection().execute(
-                        "UPDATE scans SET status = ?1, finished_at = ?2 WHERE id = ?3",
-                        rusqlite::params![status, unix_now(), scan_id],
-                    );
+                    let _ = self.writer().call(move |connection| {
+                        connection.execute(
+                            "UPDATE scans SET status = ?1, finished_at = ?2 WHERE id = ?3",
+                            rusqlite::params![status, unix_now(), scan_id],
+                        )?;
+                        Ok(())
+                    });
                 }
                 Err(error)
             }
@@ -711,29 +715,32 @@ impl Index {
         Ok(None)
     }
 
-    fn begin_scan(&mut self, volume_id: VolumeId, scope: &str) -> Result<(i64, i64)> {
-        let transaction = self.connection_mut().transaction()?;
-        // A previous process may have died mid-scan.
-        transaction.execute(
-            "UPDATE scans SET status = 'failed', finished_at = ?1 WHERE status = 'running'",
-            [unix_now()],
-        )?;
-        transaction.execute(
-            "INSERT OR IGNORE INTO roots (volume_id, relative_path, added_at) VALUES (?1, ?2, ?3)",
-            rusqlite::params![volume_id.0, scope, unix_now()],
-        )?;
-        let root_id: i64 = transaction.query_row(
-            "SELECT id FROM roots WHERE volume_id = ?1 AND relative_path = ?2",
-            rusqlite::params![volume_id.0, scope],
-            |row| row.get(0),
-        )?;
-        transaction.execute(
-            "INSERT INTO scans (root_id, started_at) VALUES (?1, ?2)",
-            rusqlite::params![root_id, unix_now()],
-        )?;
-        let scan_id = transaction.last_insert_rowid();
-        transaction.commit()?;
-        Ok((root_id, scan_id))
+    fn begin_scan(&self, volume_id: VolumeId, scope: &str) -> Result<(i64, i64)> {
+        let scope = scope.to_string();
+        self.writer().call(move |connection| {
+            let transaction = connection.transaction()?;
+            // A previous process may have died mid-scan.
+            transaction.execute(
+                "UPDATE scans SET status = 'failed', finished_at = ?1 WHERE status = 'running'",
+                [unix_now()],
+            )?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO roots (volume_id, relative_path, added_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![volume_id.0, scope, unix_now()],
+            )?;
+            let root_id: i64 = transaction.query_row(
+                "SELECT id FROM roots WHERE volume_id = ?1 AND relative_path = ?2",
+                rusqlite::params![volume_id.0, scope],
+                |row| row.get(0),
+            )?;
+            transaction.execute(
+                "INSERT INTO scans (root_id, started_at) VALUES (?1, ?2)",
+                rusqlite::params![root_id, unix_now()],
+            )?;
+            let scan_id = transaction.last_insert_rowid();
+            transaction.commit()?;
+            Ok((root_id, scan_id))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -779,14 +786,15 @@ impl Index {
             pool: Pool::new(threads, ledger),
         });
         let (sender, receiver) = mpsc::sync_channel::<Listing>(CHANNEL_CAPACITY);
-        let mut stage = StageStore::create(
+        // The guard removes the stage files on every way out that is not a successful commit.
+        let mut stage = StageGuard::new(StageStore::create(
             &staging_dir,
             StageMetadata {
                 scan_id,
                 root_id,
                 volume_id: volume_id.0,
             },
-        )?;
+        )?);
 
         let mut outcome: Result<()> = Ok(());
         let mut handles = Vec::with_capacity(threads);
@@ -890,138 +898,10 @@ impl Index {
         }
         outcome?;
         cancel.check()?;
-        stage.complete()?;
-        let mut reader = StageStore::open_completed(stage.path())?;
-        let expected = StageMetadata {
-            scan_id,
-            root_id,
-            volume_id: volume_id.0,
-        };
-        if reader.metadata() != expected {
-            return Err(Error::System(
-                "staging metadata does not match the active scan".into(),
-            ));
-        }
-        // Only now, after all filesystem I/O and staging writes have finished, open the
-        // main-index transaction. Readers and other volumes remain unblocked during scanning.
-        let transaction = self
-            .connection_mut()
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing_root: Option<(i64, Option<i64>, Option<i64>)> = transaction
-            .query_row(
-                "SELECT id, subtree_bytes, subtree_files FROM entries
-                 WHERE root_id = ?1 AND parent_id IS NULL",
-                [root_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let baseline = existing_root.is_none();
-        let (root_row, root_old_totals) = match existing_root {
-            Some((id, Some(bytes), Some(files))) => (
-                id,
-                Some((from_sql_integer(bytes)?, from_sql_integer(files)?)),
-            ),
-            Some((id, _, _)) => (id, None),
-            None => {
-                transaction.execute(
-                    "INSERT INTO entries (root_id, parent_id, name, is_dir, last_seen_scan)
-                     VALUES (?1, NULL, ?2, 1, ?3)",
-                    rusqlite::params![root_id, scope, scan_id],
-                )?;
-                (transaction.last_insert_rowid(), None)
-            }
-        };
-        let mut writer = Writer {
-            select_children: transaction.prepare(
-                "SELECT name, id, is_dir, size, modified, subtree_bytes, subtree_files
-                 FROM entries WHERE parent_id = ?1",
-            )?,
-            insert: transaction.prepare(
-                "INSERT OR IGNORE INTO entries
-                    (root_id, parent_id, name, is_dir, size, modified, extension, category, last_seen_scan)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )?,
-            update_file: transaction.prepare(
-                "UPDATE entries SET size = ?1, modified = ?2, last_seen_scan = ?3 WHERE id = ?4",
-            )?,
-            delete_entry: transaction.prepare("DELETE FROM entries WHERE id = ?1")?,
-            insert_change: transaction.prepare(
-                "INSERT INTO changes (scan_id, kind, path, is_dir, old_size, new_size)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?,
-            connection: &transaction,
-            dirs: vec![DirAccumulator {
-                id: root_row,
-                parent: None,
-                bytes: 0,
-                files: 0,
-                old_totals: root_old_totals,
-                is_new: baseline,
-                change_id: None,
-            }],
-            awaiting_listing: HashMap::from([(0, 0)]),
-            summary: ScanSummary {
-                scan_id,
-                root_id,
-                volume_id,
-                first_scan: baseline,
-                files: 0,
-                dirs: 1,
-                total_bytes: 0,
-                skipped_dirs: 0,
-                skipped_files: 0,
-                skipped_paths: Vec::new(),
-                changes: ChangeCounts::default(),
-            },
-            base: root.to_path_buf(),
-            scope: scope.to_string(),
-            baseline,
-            processed: 0,
-            interval: options.progress_interval.max(1),
-        };
-        while let Some(directory) = reader.next_directory()? {
-            cancel.check()?;
-            let listing = listing_from_stage(&root, directory);
-            writer.apply_staged(listing, progress, cancel)?;
-        }
-        drop(reader);
 
-        let (mut dirs, summary) = writer.finish();
-
-        // Parents precede children in `dirs`, so one reverse pass rolls totals up.
-        for index in (0..dirs.len()).rev() {
-            if let Some(parent) = dirs[index].parent {
-                let (bytes, files) = (dirs[index].bytes, dirs[index].files);
-                dirs[parent].bytes = dirs[parent].bytes.saturating_add(bytes);
-                dirs[parent].files += files;
-            }
-        }
-        {
-            let mut update = transaction.prepare(
-                "UPDATE entries SET subtree_bytes = ?1, subtree_files = ?2 WHERE id = ?3",
-            )?;
-            let mut update_change =
-                transaction.prepare("UPDATE changes SET new_size = ?1 WHERE id = ?2")?;
-            for (index, dir) in dirs.iter().enumerate() {
-                if index % 1024 == 0 {
-                    cancel.check()?;
-                }
-                if dir.old_totals != Some((dir.bytes, dir.files)) {
-                    update.execute(rusqlite::params![
-                        to_sql_integer(dir.bytes)?,
-                        to_sql_integer(dir.files)?,
-                        dir.id
-                    ])?;
-                }
-                if let Some(change_id) = dir.change_id {
-                    update_change
-                        .execute(rusqlite::params![to_sql_integer(dir.bytes)?, change_id])?;
-                }
-            }
-        }
-
-        // The caller's last word on the lease, as late as it can be given before the commit.
-        // Returning here drops the transaction (a rollback); `scan` records the interruption.
+        // The caller's last word on the lease, given before the stage is completed and outside any
+        // write transaction: a device probe never holds the write lock. Nothing has touched the
+        // index yet, so a refusal leaves it exactly as it was; `scan` records the interruption.
         // A cancellation that arrived while the guard was running wins over any verdict.
         let verdict = guard.check(lease);
         cancel.check()?;
@@ -1039,27 +919,237 @@ impl Index {
             }
         }
 
-        transaction.execute(
-            "UPDATE scans SET status = 'completed', finished_at = ?1,
-                 file_count = ?2, total_bytes = ?3, skipped_dirs = ?4 WHERE id = ?5",
-            rusqlite::params![
-                unix_now(),
-                to_sql_integer(summary.files)?,
-                to_sql_integer(summary.total_bytes)?,
-                to_sql_integer(summary.skipped_dirs)?,
-                scan_id
-            ],
-        )?;
-        transaction.execute(
-            "UPDATE volumes SET index_generation = index_generation + 1, last_scan_id = ?1,
-                 last_scanned_at = ?2 WHERE id = ?3",
-            rusqlite::params![scan_id, unix_now(), volume_id.0],
-        )?;
-        transaction.commit()?;
-        let _ = stage.remove();
-        progress.report(snapshot(&summary));
-        Ok(summary)
+        stage.complete()?;
+        let plan = ApplyPlan {
+            stage_path: stage.path().to_path_buf(),
+            root: root.to_path_buf(),
+            scope: scope.to_string(),
+            volume_id,
+            root_id,
+            scan_id,
+        };
+        match self.apply_stage(plan, options, progress, cancel) {
+            Ok(summary) => {
+                // Removed only now that the transaction is committed.
+                stage.finish();
+                progress.report(snapshot(&summary));
+                Ok(summary)
+            }
+            Err(error) => {
+                if completed_stage_is_recoverable(&error) {
+                    stage.retain();
+                }
+                Err(error)
+            }
+        }
     }
+
+    /// Replays a completed stage into the index on the writer thread, in one `BEGIN IMMEDIATE`
+    /// transaction, and commits it. Any error returns before the commit, which rolls the
+    /// transaction back. Progress events are delivered to `progress` on the calling thread.
+    fn apply_stage(
+        &self,
+        plan: ApplyPlan,
+        options: &ScanOptions,
+        progress: &dyn ProgressSink<ScanProgress>,
+        cancel: &CancelToken,
+    ) -> Result<ScanSummary> {
+        let interval = options.progress_interval;
+        let cancel = cancel.clone();
+        self.writer().call_with_events(
+            move |connection, emit| {
+                apply_stage_in(connection, &plan, interval, &EmitSink(emit), &cancel)
+            },
+            |event| progress.report(event),
+        )
+    }
+}
+
+/// The apply transaction itself. Runs on the writer thread, which owns `connection`.
+fn apply_stage_in(
+    connection: &mut Connection,
+    plan: &ApplyPlan,
+    progress_interval: u64,
+    progress: &dyn ProgressSink<ScanProgress>,
+    cancel: &CancelToken,
+) -> Result<ScanSummary> {
+    let (volume_id, root_id, scan_id) = (plan.volume_id, plan.root_id, plan.scan_id);
+    let (stage_path, root, scope) = (&plan.stage_path, &plan.root, &plan.scope);
+    let mut reader = StageStore::open_completed(stage_path)?;
+    let expected = StageMetadata {
+        scan_id,
+        root_id,
+        volume_id: volume_id.0,
+    };
+    if reader.metadata() != expected {
+        return Err(Error::System(
+            "staging metadata does not match the active scan".into(),
+        ));
+    }
+    // Only now, after all filesystem I/O and staging writes have finished, open the
+    // main-index transaction. Readers and other volumes remain unblocked during scanning.
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing_root: Option<(i64, Option<i64>, Option<i64>)> = transaction
+        .query_row(
+            "SELECT id, subtree_bytes, subtree_files FROM entries
+             WHERE root_id = ?1 AND parent_id IS NULL",
+            [root_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let baseline = existing_root.is_none();
+    let (root_row, root_old_totals) = match existing_root {
+        Some((id, Some(bytes), Some(files))) => (
+            id,
+            Some((from_sql_integer(bytes)?, from_sql_integer(files)?)),
+        ),
+        Some((id, _, _)) => (id, None),
+        None => {
+            transaction.execute(
+                "INSERT INTO entries (root_id, parent_id, name, is_dir, last_seen_scan)
+                 VALUES (?1, NULL, ?2, 1, ?3)",
+                rusqlite::params![root_id, scope, scan_id],
+            )?;
+            (transaction.last_insert_rowid(), None)
+        }
+    };
+    let mut writer = Writer {
+        select_children: transaction.prepare(
+            "SELECT name, id, is_dir, size, modified, subtree_bytes, subtree_files
+             FROM entries WHERE parent_id = ?1",
+        )?,
+        insert: transaction.prepare(
+            "INSERT OR IGNORE INTO entries
+                (root_id, parent_id, name, is_dir, size, modified, extension, category, last_seen_scan)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?,
+        update_file: transaction.prepare(
+            "UPDATE entries SET size = ?1, modified = ?2, last_seen_scan = ?3 WHERE id = ?4",
+        )?,
+        delete_entry: transaction.prepare("DELETE FROM entries WHERE id = ?1")?,
+        insert_change: transaction.prepare(
+            "INSERT INTO changes (scan_id, kind, path, is_dir, old_size, new_size)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?,
+        connection: &transaction,
+        dirs: vec![DirAccumulator {
+            id: root_row,
+            parent: None,
+            bytes: 0,
+            files: 0,
+            old_totals: root_old_totals,
+            is_new: baseline,
+            change_id: None,
+        }],
+        awaiting_listing: HashMap::from([(0, 0)]),
+        summary: ScanSummary {
+            scan_id,
+            root_id,
+            volume_id,
+            first_scan: baseline,
+            files: 0,
+            dirs: 1,
+            total_bytes: 0,
+            skipped_dirs: 0,
+            skipped_files: 0,
+            skipped_paths: Vec::new(),
+            changes: ChangeCounts::default(),
+        },
+        base: root.to_path_buf(),
+        scope: scope.to_string(),
+        baseline,
+        processed: 0,
+        interval: progress_interval.max(1),
+    };
+    while let Some(directory) = reader.next_directory()? {
+        cancel.check()?;
+        let listing = listing_from_stage(root, directory);
+        writer.apply_staged(listing, progress, cancel)?;
+    }
+    drop(reader);
+
+    let (mut dirs, summary) = writer.finish();
+
+    // Parents precede children in `dirs`, so one reverse pass rolls totals up.
+    for index in (0..dirs.len()).rev() {
+        if let Some(parent) = dirs[index].parent {
+            let (bytes, files) = (dirs[index].bytes, dirs[index].files);
+            dirs[parent].bytes = dirs[parent].bytes.saturating_add(bytes);
+            dirs[parent].files += files;
+        }
+    }
+    {
+        let mut update = transaction
+            .prepare("UPDATE entries SET subtree_bytes = ?1, subtree_files = ?2 WHERE id = ?3")?;
+        let mut update_change =
+            transaction.prepare("UPDATE changes SET new_size = ?1 WHERE id = ?2")?;
+        for (index, dir) in dirs.iter().enumerate() {
+            if index % 1024 == 0 {
+                cancel.check()?;
+            }
+            if dir.old_totals != Some((dir.bytes, dir.files)) {
+                update.execute(rusqlite::params![
+                    to_sql_integer(dir.bytes)?,
+                    to_sql_integer(dir.files)?,
+                    dir.id
+                ])?;
+            }
+            if let Some(change_id) = dir.change_id {
+                update_change.execute(rusqlite::params![to_sql_integer(dir.bytes)?, change_id])?;
+            }
+        }
+    }
+
+    transaction.execute(
+        "UPDATE scans SET status = 'completed', finished_at = ?1,
+             file_count = ?2, total_bytes = ?3, skipped_dirs = ?4 WHERE id = ?5",
+        rusqlite::params![
+            unix_now(),
+            to_sql_integer(summary.files)?,
+            to_sql_integer(summary.total_bytes)?,
+            to_sql_integer(summary.skipped_dirs)?,
+            scan_id
+        ],
+    )?;
+    transaction.execute(
+        "UPDATE volumes SET index_generation = index_generation + 1, last_scan_id = ?1,
+             last_scanned_at = ?2 WHERE id = ?3",
+        rusqlite::params![scan_id, unix_now(), volume_id.0],
+    )?;
+    transaction.commit()?;
+    Ok(summary)
+}
+
+/// What `apply_stage` needs to know about the scan whose stage it replays.
+struct ApplyPlan {
+    stage_path: PathBuf,
+    root: PathBuf,
+    scope: String,
+    volume_id: VolumeId,
+    root_id: i64,
+    scan_id: i64,
+}
+
+/// Forwards the progress of an apply running on the writer thread to the caller's thread.
+struct EmitSink<'a>(&'a (dyn Fn(ScanProgress) + Sync));
+
+impl ProgressSink<ScanProgress> for EmitSink<'_> {
+    fn report(&self, event: ScanProgress) {
+        (self.0)(event);
+    }
+}
+
+/// Whether a completed stage whose apply failed is kept for the startup sweep instead of being
+/// removed at once. Cancellation and device loss end the scan for good, so their stage is
+/// worthless; a database, I/O or internal failure says nothing against the stage itself.
+fn completed_stage_is_recoverable(error: &Error) -> bool {
+    !matches!(
+        error,
+        Error::Cancelled
+            | Error::DeviceLost { .. }
+            | Error::LeaseStale { .. }
+            | Error::IdentityChanged { .. }
+    )
 }
 
 fn staged_directory(root: &Path, listing: Listing) -> Result<StagedDirectory> {
@@ -1711,15 +1801,13 @@ mod tests {
         let tree = sample_tree();
         let mut index = Index::open_in_memory().unwrap();
         index
-            .connection()
-            .execute_batch(
+            .test_batch(
                 "INSERT INTO volumes (id, confidence, first_seen_at, last_seen_at) VALUES (1, 'weak', 0, 0);
                  INSERT INTO roots (volume_id, relative_path, added_at) VALUES (1, 'x', 0);",
             )
             .unwrap();
         index
-            .connection()
-            .execute("INSERT INTO scans (root_id, started_at) VALUES (1, 0)", [])
+            .test_execute("INSERT INTO scans (root_id, started_at) VALUES (1, 0)", &[])
             .unwrap();
         scan(&mut index, &tree.0).unwrap();
         assert_eq!(
