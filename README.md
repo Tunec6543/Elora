@@ -1,38 +1,218 @@
-# Elora
+# ELORA
 
-```
-crates/elora-core/   core logic, no UI dependencies
-  error.rs           single Error type
-  progress.rs        ProgressSink + CancelToken
-  category.rs        FileCategory
-  volumes.rs         raw OS volume list (sysinfo)
-  format.rs          format_size, format_gb
-  volume/            volumes as physical filesystems (phase A1)
-    mod.rs           VolumeId, MediaClass, ScanPolicy, Confidence, VolumeSnapshot, VolumeInfo
-    identity.rs      which known volume is this snapshot? (strong id, then weak fingerprint)
-    probe.rs         VolumeProbe trait, SysinfoProbe, FakeProbe
-    registry.rs      VolumeRegistry: arrivals/removals, VolumeLease (epoch), lease_for_path, resolve_mismatch
-    scope.rs         scan scopes: volume-relative, '/'-separated, non-overlapping
-    scenarios.rs     end-to-end tests: several volumes, swapped devices, remounts (tests only)
-  index/             SQLite index: migrations (user_version), WAL, Index owner, queries
-    migrations/      0001_init.sql, 0002_volumes.sql (volumes, volume-relative paths)
-    volumes.rs       volumes/roots/samples in the database
-    sample.rs        sample check: do the stored files exist on the mounted volume?
-  scan.rs            parallel scan -> one writer -> one transaction; incremental from the 2nd run
-  duplicates.rs      size -> quick hash -> hard-link merge (file ids) -> full BLAKE3
-  examples/          scan.rs, duplicates.rs (go through the registry like a real caller)
-reference/           put the untouched eloraPrototype/ here (git-ignored)
-```
+### Efficient Logic Optimized Rust Architecture
 
-Run tests: `cargo test`
+**A modern desktop file manager focused on storage intelligence, visual clarity, and efficient file system analysis.**
 
-Examples (set `ELORA_DB` to a path outside the scanned folder to keep the index between runs):
-```
-cargo run --release -p elora-core --example scan -- C:\Users 8 verify
-cargo run --release -p elora-core --example duplicates -- C:\Users 1024 8
-```
+Elora is an experimental desktop application designed to make understanding and managing disk space more intuitive.
 
-Paths in the index are relative to the volume (`Users/kotla/a.txt`); where a volume is
-mounted is resolved at run time through a `VolumeLease`.
+Built around a modular Rust architecture, Elora aims to combine native performance, reliable file system operations, and a clean, modern graphical interface.
 
-Status: phase A1 done (see the roadmap); next A4a (Fs abstraction and fault injection).
+Instead of simply displaying files and folders, Elora focuses on understanding storage: how disk space is used, which files occupy the most space, how storage changes over time, and where potential cleanup opportunities exist.
+
+---
+
+## Overview
+
+Elora is built around three core principles:
+
+- **Performance** — efficient file system scanning and resource-conscious background operations.
+- **Intelligence** — local storage analysis based on file metadata, statistics, and deterministic rules.
+- **Clarity** — presenting complex storage information through an accessible visual interface.
+
+The application is designed to work locally. Storage analysis does not require cloud services or neural network models.
+
+## Features
+
+### Storage Intelligence
+
+- **File System Indexing** — maintain a local SQLite-backed index of discovered files and directories.
+- **Parallel Scanning** — efficiently enumerate file system entries using parallel processing.
+- **Incremental Rescanning** — update the local index without rebuilding it from scratch.
+- **Scan History** — preserve information about changes between scans.
+- **Skipped File Reporting** — track files and directories that could not be processed.
+- **Duplicate Detection** — identify files with identical content through content verification.
+- **Hard Link Awareness** — account for hard-linked files when evaluating duplicate storage usage.
+
+### Storage Analysis
+
+Planned capabilities built on top of the indexed file system:
+
+- File size distribution and percentile analysis.
+- File age and modification patterns.
+- Storage growth analysis.
+- Unusual storage consumption detection.
+- Disk capacity forecasting.
+- Rule-based cleanup recommendations.
+- Estimated recoverable storage space.
+
+### User Experience
+
+The planned graphical interface focuses on:
+
+- Visual disk space representation.
+- Storage category breakdowns.
+- Interactive file browsing.
+- Clear storage recommendations.
+- Consistent navigation and responsive layouts.
+- A unified design system.
+
+---
+
+## Architecture
+
+Elora follows a modular architecture that separates file system operations, storage analysis, and graphical presentation.
+
+| Component | Responsibility |
+|:--|:--|
+| `elora-core` | File system indexing, scanning, database operations, and storage data |
+| `elora-engine` | Storage analysis, statistics, predictions, and recommendation rules |
+| Tauri | Desktop application runtime and communication between frontend and Rust |
+| React | Graphical interface and application interactions |
+| SQLite | Persistent local storage and analysis history |
+
+### Architecture Principles
+
+- Separation of responsibilities.
+- Independent core logic.
+- Local-first data processing.
+- Background execution for resource-intensive operations.
+- Incremental data updates.
+- Testable and maintainable modules.
+
+The core is designed to remain independent of the graphical interface.
+
+## Tech Stack
+
+| Technology | Purpose |
+|:--|:--|
+| Rust | Core application logic and system operations |
+| Tauri 2 | Desktop application framework |
+| React | Frontend interface |
+| TypeScript | Type-safe frontend development |
+| Tailwind CSS | Interface styling |
+| SQLite | Local database and storage history |
+
+*The technology stack reflects the target architecture. Some components are still under development.*
+
+---
+
+## Design Philosophy
+
+Elora follows a **Soft Minimalism** design direction.
+
+Its visual identity combines simplicity, subtle depth, and a restrained use of color.
+
+### Visual Principles
+
+- Clean layouts and generous spacing.
+- Rounded surfaces and subtle shadows.
+- Clear information hierarchy.
+- Consistent interaction states.
+- Smooth and unobtrusive animations.
+- Responsive interface components.
+
+### Color Identity
+
+| Color | Hex | Role |
+|:--|:--|:--|
+| Terracotta | `#BF4121` | Primary accent |
+| White | `#FFFFFF` | Main surfaces |
+| Dark Gray | `#343434` | Secondary dark surfaces |
+| Gray | `#D9D9D9` | Neutral elements |
+| Black | `#000000` | Primary contrast |
+
+The goal is to make complex technical information feel approachable without sacrificing functionality.
+
+---
+
+## Platform
+
+**Current target platform:**
+
+- Windows 10
+- Windows 11
+
+Other operating systems are not currently supported.
+
+---
+
+## Development Status
+
+<details>
+<summary><strong>Implemented — elora-core</strong></summary>
+
+- Rust workspace and modular core architecture.
+- SQLite database and migrations.
+- Parallel file system scanning.
+- Persistent file system indexing.
+- Incremental rescanning.
+- File and directory change history.
+- Duplicate file detection with content verification.
+- Hard-link-aware duplicate accounting.
+- Skipped-file reporting.
+- Scan cancellation and progress tracking.
+- Automated core test suite.
+
+</details>
+
+<details>
+<summary><strong>In Development</strong></summary>
+
+- Scan lifecycle reliability and recovery.
+- Staged listing replay and consistency improvements.
+- Additional indexing safeguards.
+- Windows-specific validation and testing.
+
+</details>
+
+<details>
+<summary><strong>Planned</strong></summary>
+
+- `elora-engine` storage analysis.
+- Statistical storage insights.
+- Rule-based recommendations.
+- Disk usage forecasting.
+- Tauri desktop integration.
+- React and TypeScript interface.
+- Visual storage dashboard.
+- File management interface.
+- Cleanup functionality.
+- Integration testing and performance optimization.
+
+</details>
+
+### Testing
+
+The core is developed with automated testing as an important part of the development process.
+
+Latest recorded verification:
+
+- **223 tests passed**
+- 0 failed
+- `cargo test -p elora-core --locked`
+
+Additional platform-specific testing and validation are ongoing.
+
+---
+
+## Project Scope
+
+Elora is being developed as a desktop file manager with a focus on storage analysis and management.
+
+The current development scope follows the established project roadmap:
+
+1. Build and stabilize `elora-core`.
+2. Develop `elora-engine`.
+3. Integrate the Rust backend with Tauri.
+4. Implement the React desktop interface.
+5. Test, optimize, and prepare the application for release.
+
+The project is experimental, and its architecture and functionality may evolve during development.
+
+---
+
+## License
+
+No license has been specified yet.
+
