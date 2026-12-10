@@ -1,14 +1,20 @@
-# ELORA
+<div align="center">   <img src="assets/branding/logo.svg" alt="Elora Logo" width="128"/>
 
-### Efficient Logic Optimized Rust Architecture
+&#x20; <h1>ELORA</h1>
 
-**A modern desktop file manager focused on storage intelligence, visual clarity, and efficient file system analysis.**
+&#x20; <p><strong>Efficient Logic Optimized Rust Architecture</strong></p>
 
-Elora is an experimental desktop application designed to make understanding and managing disk space more intuitive.
+&#x20; <p>
+&#x20;   A modern desktop file manager focused on storage intelligence,
+&#x20;   visual clarity, and efficient file system analysis.
+&#x20; </p>
 
-Built around a modular Rust architecture, Elora aims to combine native performance, reliable file system operations, and a clean, modern graphical interface.
-
-Instead of simply displaying files and folders, Elora focuses on understanding storage: how disk space is used, which files occupy the most space, how storage changes over time, and where potential cleanup opportunities exist.
+&#x20; <p>
+&#x20;   <img src="[https://img.shields.io/badge/Language-Rust-orange?style=flat-square&logo=rust](https://img.shields.io/badge/Language-Rust-orange?style=flat-square\&logo=rust)" alt="Rust">
+&#x20;   <img src="[https://img.shields.io/badge/Platform-Windows-blue?style=flat-square](https://img.shields.io/badge/Platform-Windows-blue?style=flat-square)" alt="Windows">
+&#x20;   <img src="[https://img.shields.io/badge/Status-In%20Development-yellow?style=flat-square](https://img.shields.io/badge/Status-In%20Development-yellow?style=flat-square)" alt="In Development">
+&#x20; </p>
+</div>
 
 ---
 
