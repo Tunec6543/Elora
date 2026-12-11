@@ -42,6 +42,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     Migration::rebuilding(include_str!("migrations/0002_volumes.sql")),
     Migration::rebuilding(include_str!("migrations/0003_scan_interrupted.sql")),
     Migration::rebuilding(include_str!("migrations/0004_scan_lease_reasons.sql")),
+    Migration::rebuilding(include_str!("migrations/0005_scan_index_changed.sql")),
 ];
 
 /// The schema version this build produces.
@@ -276,7 +277,7 @@ mod tests {
         migrate(&mut connection).unwrap();
 
         assert_eq!(current_version(&connection).unwrap(), LATEST_VERSION);
-        assert_eq!(LATEST_VERSION, 4);
+        assert_eq!(LATEST_VERSION, 5);
         assert_eq!(
             count(&connection, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
             0
@@ -390,5 +391,89 @@ mod tests {
             );
             assert!(insert(status, None).is_ok(), "{status}");
         }
+    }
+
+    #[test]
+    fn migration_5_accepts_the_new_reason_and_keeps_rows_links_and_the_index() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .unwrap();
+        migrate_with(&mut connection, &MIGRATIONS[..4]).unwrap();
+        assert_eq!(current_version(&connection).unwrap(), 4);
+        connection
+            .execute_batch(
+                "INSERT INTO volumes (id, confidence, first_seen_at, last_seen_at) VALUES (1, 'weak', 0, 0);
+                 INSERT INTO roots (id, volume_id, relative_path, added_at) VALUES (1, 1, '', 0);
+                 INSERT INTO scans (id, root_id, started_at, finished_at, status, file_count)
+                     VALUES (1, 1, 10, 11, 'completed', 3);
+                 INSERT INTO scans (id, root_id, started_at, finished_at, status, interrupt_reason)
+                     VALUES (2, 1, 20, 21, 'interrupted', 'identity_changed');
+                 INSERT INTO scans (id, root_id, started_at) VALUES (3, 1, 30);
+                 INSERT INTO entries (id, root_id, parent_id, name, is_dir, last_seen_scan) VALUES (1, 1, NULL, '', 1, 1);
+                 INSERT INTO changes (scan_id, kind, path, is_dir, new_size) VALUES (1, 'added', 'a', 0, 5);",
+            )
+            .unwrap();
+        // Before the migration the new reason is refused.
+        assert!(
+            connection
+                .execute(
+                    "UPDATE scans SET status = 'interrupted', interrupt_reason = 'index_changed' WHERE id = 3",
+                    [],
+                )
+                .is_err()
+        );
+
+        migrate(&mut connection).unwrap();
+
+        assert_eq!(current_version(&connection).unwrap(), 5);
+        assert_eq!(LATEST_VERSION, 5);
+        assert_eq!(
+            count(&connection, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
+            0
+        );
+        assert_eq!(count(&connection, "SELECT COUNT(*) FROM scans"), 3);
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT COUNT(*) FROM scans WHERE id = 2 AND interrupt_reason = 'identity_changed'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT COUNT(*) FROM changes WHERE scan_id = 1"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &connection,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'scans_root_time'"
+            ),
+            1
+        );
+        connection
+            .execute(
+                "UPDATE scans SET status = 'interrupted', interrupt_reason = 'index_changed' WHERE id = 3",
+                [],
+            )
+            .unwrap();
+        // The rules around the reason still hold.
+        assert!(
+            connection
+                .execute(
+                    "UPDATE scans SET interrupt_reason = 'bogus' WHERE id = 3",
+                    []
+                )
+                .is_err()
+        );
+        assert!(
+            connection
+                .execute("UPDATE scans SET status = 'completed' WHERE id = 3", [])
+                .is_err(),
+            "a reason is set exactly when the scan is interrupted"
+        );
     }
 }

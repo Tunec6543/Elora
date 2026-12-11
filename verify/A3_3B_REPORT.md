@@ -34,7 +34,8 @@
 - Raw output: `verify/a3_3b_linux.txt`.
 
 ## Windows
-Not verified. Please run `cargo test -p elora-core --locked`, `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked`.
+The user confirmed A3.3b as successfully completed (A3.3b is CLOSED); exact totals, fmt and Clippy output were not
+supplied and are not recorded here. Commands to record:  `cargo test -p elora-core --locked`, `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked`.
 Expected test total: 257 - 3 (`#[cfg(unix)]` tests in scan.rs) = 254.
 Points specific to Windows: removal of the scratch directory after the connections close; a read-only connection to a WAL database
 opened next to the write connection.

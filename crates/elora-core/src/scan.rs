@@ -47,7 +47,7 @@ use crate::index::{
     Index, RootInfo, SampleCheck, StageGuard, StageMetadata, StageStore, StagedChild,
     StagedChildKind, StagedDirectory, from_sql_integer, to_sql_integer, unix_now,
 };
-use crate::lease_guard::{LeaseVerdict, ScanGuard};
+use crate::lease_guard::{EpochCheck, LeaseVerdict, ScanGuard};
 use crate::progress::{CancelToken, ProgressSink};
 use crate::scan_status::InterruptReason;
 use crate::scan_workers::{Pool, Reservation, worker_count};
@@ -645,7 +645,7 @@ impl Index {
             Sampled::Check(_) => {}
         }
 
-        let (root_id, scan_id) = self.begin_scan(lease.volume_id, &scope_key)?;
+        let (root_id, scan_id, generation) = self.begin_scan(lease.volume_id, &scope_key)?;
         let result = self.run_scan(
             lease,
             guard,
@@ -654,6 +654,7 @@ impl Index {
             lease.volume_id,
             root_id,
             scan_id,
+            generation,
             options,
             threads,
             reservation,
@@ -677,6 +678,9 @@ impl Index {
                         .unwrap_or(false),
                     Error::IdentityChanged { .. } => self
                         .interrupt_scan(scan_id, lease.volume_id, InterruptReason::IdentityChanged)
+                        .unwrap_or(false),
+                    Error::IndexChanged { .. } => self
+                        .interrupt_scan(scan_id, lease.volume_id, InterruptReason::IndexChanged)
                         .unwrap_or(false),
                     _ => false,
                 };
@@ -715,7 +719,9 @@ impl Index {
         Ok(None)
     }
 
-    fn begin_scan(&self, volume_id: VolumeId, scope: &str) -> Result<(i64, i64)> {
+    /// Creates the scan row (and the root, if new). Also returns the volume's `index_generation` as
+    /// of this transaction: the apply refuses to run if it has moved by then.
+    fn begin_scan(&self, volume_id: VolumeId, scope: &str) -> Result<(i64, i64, i64)> {
         let scope = scope.to_string();
         self.writer().call(move |connection| {
             let transaction = connection.transaction()?;
@@ -738,8 +744,16 @@ impl Index {
                 rusqlite::params![root_id, unix_now()],
             )?;
             let scan_id = transaction.last_insert_rowid();
+            let generation: i64 = transaction
+                .query_row(
+                    "SELECT index_generation FROM volumes WHERE id = ?1",
+                    [volume_id.0],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(Error::VolumeNotFound(volume_id.0))?;
             transaction.commit()?;
-            Ok((root_id, scan_id))
+            Ok((root_id, scan_id, generation))
         })
     }
 
@@ -753,6 +767,7 @@ impl Index {
         volume_id: VolumeId,
         root_id: i64,
         scan_id: i64,
+        generation: i64,
         options: &ScanOptions,
         threads: usize,
         reservation: Reservation,
@@ -927,6 +942,9 @@ impl Index {
             volume_id,
             root_id,
             scan_id,
+            lease: lease.clone(),
+            expected_generation: generation,
+            epoch: guard.epoch_check(),
         };
         match self.apply_stage(plan, options, progress, cancel) {
             Ok(summary) => {
@@ -988,7 +1006,25 @@ fn apply_stage_in(
     }
     // Only now, after all filesystem I/O and staging writes have finished, open the
     // main-index transaction. Readers and other volumes remain unblocked during scanning.
+    // The lease is checked (from memory) before the transaction begins, so that a scan whose
+    // device is already gone never takes the write lock.
+    cancel.check()?;
+    plan.check_epoch()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Holding the write lock, nobody can change the generation any more: this comparison is final.
+    let generation: i64 = transaction
+        .query_row(
+            "SELECT index_generation FROM volumes WHERE id = ?1",
+            [volume_id.0],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(Error::VolumeNotFound(volume_id.0))?;
+    if generation != plan.expected_generation {
+        return Err(Error::IndexChanged {
+            volume_id: volume_id.0,
+        });
+    }
     let existing_root: Option<(i64, Option<i64>, Option<i64>)> = transaction
         .query_row(
             "SELECT id, subtree_bytes, subtree_files FROM entries
@@ -1116,6 +1152,10 @@ fn apply_stage_in(
              last_scanned_at = ?2 WHERE id = ?3",
         rusqlite::params![scan_id, unix_now(), volume_id.0],
     )?;
+    // The last word before the commit: a cancellation or a lease that went stale while the stage
+    // was being replayed rolls everything back.
+    cancel.check()?;
+    plan.check_epoch()?;
     transaction.commit()?;
     Ok(summary)
 }
@@ -1128,6 +1168,25 @@ struct ApplyPlan {
     volume_id: VolumeId,
     root_id: i64,
     scan_id: i64,
+    /// The lease the scan runs under, for the writer's epoch check.
+    lease: VolumeLease,
+    /// `volumes.index_generation` as of `begin_scan`; the apply refuses to run on another one.
+    expected_generation: i64,
+    /// The guard's in-memory epoch check, if it supplied one.
+    epoch: Option<Arc<dyn EpochCheck>>,
+}
+
+impl ApplyPlan {
+    /// `Error::LeaseStale` unless the lease is still the current one (or no check was supplied).
+    /// Memory only; see [`EpochCheck`].
+    fn check_epoch(&self) -> Result<()> {
+        match &self.epoch {
+            Some(epoch) if !epoch.is_current(&self.lease) => Err(Error::LeaseStale {
+                volume_id: self.volume_id.0,
+            }),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Forwards the progress of an apply running on the writer thread to the caller's thread.
@@ -1149,6 +1208,7 @@ fn completed_stage_is_recoverable(error: &Error) -> bool {
             | Error::DeviceLost { .. }
             | Error::LeaseStale { .. }
             | Error::IdentityChanged { .. }
+            | Error::IndexChanged { .. }
     )
 }
 

@@ -50,6 +50,9 @@ pub enum InterruptReason {
     LeaseStale,
     /// When the scan finished a different device was found where its volume was.
     IdentityChanged,
+    /// The volume's index was changed by someone else (its `index_generation` moved) while the
+    /// scan was running, so the staged result was refused instead of being applied on top of it.
+    IndexChanged,
 }
 
 impl InterruptReason {
@@ -59,6 +62,7 @@ impl InterruptReason {
             Self::DeviceLost => "device_lost",
             Self::LeaseStale => "lease_stale",
             Self::IdentityChanged => "identity_changed",
+            Self::IndexChanged => "index_changed",
         }
     }
 
@@ -68,6 +72,7 @@ impl InterruptReason {
             "device_lost" => Some(Self::DeviceLost),
             "lease_stale" => Some(Self::LeaseStale),
             "identity_changed" => Some(Self::IdentityChanged),
+            "index_changed" => Some(Self::IndexChanged),
             _ => None,
         }
     }
@@ -103,6 +108,7 @@ mod tests {
             (InterruptReason::DeviceLost, "device_lost"),
             (InterruptReason::LeaseStale, "lease_stale"),
             (InterruptReason::IdentityChanged, "identity_changed"),
+            (InterruptReason::IndexChanged, "index_changed"),
         ] {
             assert_eq!(reason.as_str(), text);
             assert_eq!(InterruptReason::parse(text), Some(reason));

@@ -152,13 +152,24 @@ A3.3a Stage cleanup and lease guard outside the write transaction. CLOSED.
      Windows: confirmed successful by the user; exact totals were not supplied (expected 241 =
      244 minus the 3 cfg(unix) tests).
 
-A3.3b Writer ownership split. IMPLEMENTED, awaiting Windows verification and approval to close.
+A3.3b Writer ownership split. CLOSED.
      IndexWriter is a cloneable handle to the actor that owns the only write connection; Index
      keeps a read-only WAL connection (query_only) and routes every write through the writer
      (volumes, interrupt, begin_scan, final scan status, the apply transaction). The apply runs on
      the writer thread; its progress is delivered synchronously on the calling thread.
      open_in_memory() is now a private temp-file WAL database removed on drop (staging included).
-     Details: verify/A3_3B_REPORT.md. Linux: 257 passed, 0 failed (verified). Windows: pending.
+     Details: verify/A3_3B_REPORT.md. Linux: 257 passed, 0 failed (verified).
+     Windows: confirmed successful by the user; exact totals were not supplied (expected 254).
+
+A3.3c Writer-side validation: epoch check and index_generation. IMPLEMENTED, awaiting Windows
+     verification and approval to close.
+     EpochCheck (thread-safe, memory only) is supplied by the guard (ScanGuard::epoch_check) and
+     asked on the writer thread before BEGIN IMMEDIATE and right before the commit; a stale lease
+     rolls the apply back with LeaseStale. EpochBoard is a ready-made implementation. The volume's
+     index_generation is read by begin_scan and compared right after BEGIN IMMEDIATE; a mismatch
+     is Error::IndexChanged, interrupt reason 'index_changed' (migration 0005, scans rebuilt), the
+     stage is removed. A final cancel check precedes the commit.
+     Details: verify/A3_3C_REPORT.md. Linux: 267 passed, 0 failed (verified). Windows: pending.
 
 
 4. PHASE A - MULTI-VOLUME (mandatory before elora-engine)
@@ -197,8 +208,8 @@ A3  Staged scan and writer actor (needs A1 and A2). Design accepted in six parts
     3. A single IndexWriter actor owns the only write connection; everyone else uses read-only
        WAL connections. Applies a stage in one short BEGIN IMMEDIATE transaction, bumps
        volumes.index_generation, marks the scan completed, deletes the stage.
-       A3.3a CLOSED. A3.3b IMPLEMENTED (writer owns the write connection). NEXT: A3.3c (ApplyStage
-       command in the actor, EpochCheck, index_generation validation, migration 0005).
+       A3.3a and A3.3b CLOSED. A3.3c IMPLEMENTED (epoch check and generation validation in the
+       writer; migration 0005). NEXT: A3.4 (per-volume job lock and coordinator) after approval.
     4. Per-volume job lock: one job per volume, different volumes scan concurrently; scan and
        cleanup on one volume are mutually exclusive. OPEN.
     5. Staging directory with free-space preflight max(256 MB, 2x estimate), hard cap default
@@ -271,11 +282,11 @@ E  React + TypeScript + Tailwind UI
 
 7. NEXT ACTION
 --------------
-A2 is closed. A3.1, A3.2 and A3.3a are closed. A3.3b (writer ownership split) is implemented and
-verified on Linux; it waits for Windows results and the user's approval to close.
-The next A3 step is A3.3c (ApplyStage in the actor with EpochCheck and index_generation validation,
-migration 0005); parts 4-6 of the accepted A3 design remain open.
-A4b (remaining tests and Phase A exit criteria) is also open. Phase A is NOT complete.
-Do not start elora-engine (phase B) before Phase A is complete.
-NEXT ACTION: run the Windows checks for A3.3b, then approve closing A3.3b and starting A3.3c.
-Do not implement A3.3c until the user explicitly approves it.
+A2 is closed. A3.1, A3.2, A3.3a and A3.3b are closed. A3.3c (writer-side epoch check and
+index_generation validation, migration 0005) is implemented and verified on Linux; it waits for
+Windows results and the user's approval to close.
+Parts 4-6 of the accepted A3 design remain open (A3.4 per-volume job lock and coordinator, A3.5
+staging policy and startup sweep). A4b (remaining tests and Phase A exit criteria) is also open.
+Phase A is NOT complete. Do not start elora-engine (phase B) before Phase A is complete.
+NEXT ACTION: run the Windows checks for A3.3c, then approve closing A3.3c and starting A3.4.
+Do not implement A3.4 until the user explicitly approves it.

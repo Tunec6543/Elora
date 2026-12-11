@@ -59,6 +59,11 @@ pub enum Error {
     IdentityChanged {
         volume_id: i64,
     },
+    /// The volume's index was changed by someone else (its `index_generation` moved) between the
+    /// start of the scan and the moment the writer applied it. Nothing of the scan was applied.
+    IndexChanged {
+        volume_id: i64,
+    },
 }
 
 impl Error {
@@ -124,6 +129,12 @@ impl fmt::Display for Error {
                     "a different device was found where volume {volume_id} was when the scan finished"
                 )
             }
+            Self::IndexChanged { volume_id } => {
+                write!(
+                    f,
+                    "the index of volume {volume_id} was changed while the scan was running"
+                )
+            }
         }
     }
 }
@@ -187,9 +198,11 @@ mod tests {
     fn lease_errors_name_the_volume_and_are_not_io_errors() {
         let stale = Error::LeaseStale { volume_id: 5 };
         let changed = Error::IdentityChanged { volume_id: 6 };
+        let moved = Error::IndexChanged { volume_id: 7 };
         assert!(stale.to_string().contains("volume 5"));
         assert!(changed.to_string().contains("volume 6"));
-        for error in [&stale, &changed] {
+        assert!(moved.to_string().contains("volume 7"));
+        for error in [&stale, &changed, &moved] {
             assert_eq!(error.device_error_class(), None);
             assert!(!error.is_definitive_device_loss() && !error.is_suspected_device_loss());
         }

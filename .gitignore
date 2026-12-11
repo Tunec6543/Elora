@@ -1,5 +1,6 @@
 /target
 /reference
+/assets
 *.db
 *.db-wal
 *.db-shm

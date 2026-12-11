@@ -31,7 +31,7 @@ fn mark_interrupted(
 
 impl Index {
     /// Records that a running scan was interrupted because of its lease: marks the scan row
-    /// `interrupted` with `reason` (`LeaseStale` or `IdentityChanged`) and sets its `finished_at`,
+    /// `interrupted` with `reason` (`LeaseStale`, `IdentityChanged` or `IndexChanged`) and sets its `finished_at`,
     /// in a transaction of its own. `DeviceLost` is refused with an error and nothing is written:
     /// it needs [`Index::interrupt_scan_device_lost`], which also marks the volume offline.
     ///
@@ -248,6 +248,7 @@ mod tests {
         for reason in [
             InterruptReason::LeaseStale,
             InterruptReason::IdentityChanged,
+            InterruptReason::IndexChanged,
         ] {
             let fixture = Fixture::new();
             assert!(
