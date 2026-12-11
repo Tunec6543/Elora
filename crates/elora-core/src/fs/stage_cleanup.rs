@@ -22,16 +22,16 @@ use crate::scan::{ScanOptions, ScanSummary};
 use crate::testutil::{TempDir, test_lease};
 use crate::volume::registry::VolumeLease;
 
-struct Rig {
-    fs: FakeFs,
-    device: DeviceId,
-    mount: PathBuf,
-    index: Index,
-    dir: TempDir,
+pub(super) struct Rig {
+    pub(super) fs: FakeFs,
+    pub(super) device: DeviceId,
+    pub(super) mount: PathBuf,
+    pub(super) index: Index,
+    pub(super) dir: TempDir,
 }
 
 impl Rig {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let fs = FakeFs::new();
         let device = fs.add_device();
         let mount = PathBuf::from("/m/usb");
@@ -54,15 +54,15 @@ impl Rig {
         rig
     }
 
-    fn put(&self, relative: &str, size: usize) {
+    pub(super) fn put(&self, relative: &str, size: usize) {
         self.fs.write(self.mount.join(relative), &vec![0_u8; size]);
     }
 
-    fn lease(&self) -> VolumeLease {
+    pub(super) fn lease(&self) -> VolumeLease {
         test_lease(&self.index, &self.mount)
     }
 
-    fn scan_with(
+    pub(super) fn scan_with(
         &mut self,
         options: &ScanOptions,
         cancel: &CancelToken,
@@ -74,13 +74,13 @@ impl Rig {
             .scan(&lease, Path::new(""), options, progress, cancel, guard)
     }
 
-    fn scan_ok(&mut self) -> ScanSummary {
+    pub(super) fn scan_ok(&mut self) -> ScanSummary {
         let options = one_thread();
         self.scan_with(&options, &CancelToken::new(), &NoProgress, &UncheckedLease)
             .unwrap()
     }
 
-    fn staged_files(&self) -> Vec<String> {
+    pub(super) fn staged_files(&self) -> Vec<String> {
         match std::fs::read_dir(self.dir.path("staging")) {
             Ok(entries) => entries
                 .flatten()
@@ -90,14 +90,14 @@ impl Rig {
         }
     }
 
-    fn count(&self, sql: &str) -> i64 {
+    pub(super) fn count(&self, sql: &str) -> i64 {
         self.index
             .connection()
             .query_row(sql, [], |row| row.get(0))
             .unwrap()
     }
 
-    fn last_scan(&self) -> (String, Option<String>) {
+    pub(super) fn last_scan(&self) -> (String, Option<String>) {
         self.index
             .connection()
             .query_row(
@@ -109,7 +109,7 @@ impl Rig {
     }
 
     /// The parts of the index a failed scan must leave alone.
-    fn index_state(&self) -> (i64, i64, i64, i64) {
+    pub(super) fn index_state(&self) -> (i64, i64, i64, i64) {
         (
             self.count("SELECT COUNT(*) FROM entries"),
             self.count("SELECT COUNT(*) FROM changes"),
@@ -119,7 +119,7 @@ impl Rig {
     }
 }
 
-fn one_thread() -> ScanOptions {
+pub(super) fn one_thread() -> ScanOptions {
     ScanOptions {
         threads: 1,
         ..ScanOptions::default()

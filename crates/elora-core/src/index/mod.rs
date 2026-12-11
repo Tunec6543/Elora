@@ -23,7 +23,8 @@ use std::sync::Arc;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::fs::{Fs, RealFs};
-use crate::scan_workers::{AbandonLedger, abandon_cap};
+use crate::jobs::JobLocks;
+use crate::scan_workers::AbandonLedger;
 use crate::{Error, Result};
 
 pub use migrations::LATEST_VERSION;
@@ -47,12 +48,15 @@ pub struct Index {
     /// The actor that owns the only write connection.
     writer: IndexWriter,
     fs: Arc<dyn Fs>,
-    /// Scan workers left behind in hung OS calls (see `scan_workers`).
-    abandoned: Arc<AbandonLedger>,
+    /// One job per volume, and the abandoned-worker budget of each volume (see `jobs`).
+    jobs: Arc<JobLocks>,
     /// Staging storage is colocated with the application-selected index directory.
     staging_dir: PathBuf,
-    /// The private directory of an `open_in_memory` index; removed when the index is dropped.
-    _scratch: Option<ScratchDir>,
+    /// The database file, so that a session can open its own read connection.
+    database_path: PathBuf,
+    /// The private directory of an `open_in_memory` index; removed when the last index (or
+    /// session) that shares it is dropped.
+    _scratch: Option<Arc<ScratchDir>>,
 }
 
 /// A private temporary directory holding the database, its WAL files and the staging directory of
@@ -110,10 +114,10 @@ impl Index {
         let scratch = ScratchDir::create()?;
         let database = scratch.0.join("index.db");
         let staging_dir = scratch.0.join("staging");
-        Self::init(&database, staging_dir, Some(scratch))
+        Self::init(&database, staging_dir, Some(Arc::new(scratch)))
     }
 
-    fn init(path: &Path, staging_dir: PathBuf, scratch: Option<ScratchDir>) -> Result<Self> {
+    fn init(path: &Path, staging_dir: PathBuf, scratch: Option<Arc<ScratchDir>>) -> Result<Self> {
         let mut connection = Connection::open(path)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", true)?;
@@ -130,40 +134,60 @@ impl Index {
         migrations::migrate(&mut connection)?;
 
         // The reader is opened after the migrations, so it sees the final schema.
-        let reader = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        reader.busy_timeout(std::time::Duration::from_secs(5))?;
-        reader.pragma_update(None, "query_only", true)?;
+        let reader = open_reader(path)?;
         let writer = IndexWriter::start(connection)?;
         Ok(Self {
             reader,
             writer,
             fs: Arc::new(RealFs),
-            abandoned: AbandonLedger::new(abandon_cap()),
+            jobs: JobLocks::new(),
             staging_dir,
+            database_path: path.to_path_buf(),
             _scratch: scratch,
         })
     }
 
+    /// A second `Index` over the same database for another thread (A3.4).
+    ///
+    /// It has a read connection of its own (connections are not shared between threads) and shares
+    /// everything else with this index and its other sessions: the writer, the filesystem, the
+    /// per-volume job locks and abandoned-worker budgets, the staging directory and, for a
+    /// throw-away index, the scratch directory, which is removed once the last of them is dropped.
+    /// Set the filesystem (`set_fs`) before creating sessions: a session shares the one it finds.
+    pub fn session(&self) -> Result<Self> {
+        Ok(Self {
+            reader: open_reader(&self.database_path)?,
+            writer: self.writer.clone(),
+            fs: Arc::clone(&self.fs),
+            jobs: Arc::clone(&self.jobs),
+            staging_dir: self.staging_dir.clone(),
+            database_path: self.database_path.clone(),
+            _scratch: self._scratch.clone(),
+        })
+    }
+
     /// Threads left behind by earlier scans that are still blocked in OS calls (stuck workers and
-    /// stuck probe threads). They are bounded by [`abandon_cap`]; scans that could exceed the limit
-    /// are refused until some of them exit.
+    /// stuck probe threads), over all volumes. Each volume is bounded by
+    /// [`abandon_cap`](crate::scan_workers::abandon_cap); a scan that could exceed its volume's
+    /// limit is refused until some of them exit.
     pub fn abandoned_workers(&self) -> usize {
-        self.abandoned.live()
+        self.jobs.abandoned_workers()
     }
 
     /// Lowers or raises the cap of abandoned workers (tests use small caps).
     #[cfg(test)]
     pub(crate) fn set_max_abandoned_workers(&self, cap: usize) {
-        self.abandoned.set_cap(cap);
+        self.jobs.set_abandon_cap(cap);
     }
 
-    pub(crate) fn abandon_ledger(&self) -> &Arc<AbandonLedger> {
-        &self.abandoned
+    /// The abandoned-worker ledger of one volume.
+    pub(crate) fn abandon_ledger(&self, volume_id: crate::volume::VolumeId) -> Arc<AbandonLedger> {
+        self.jobs.ledger(volume_id)
+    }
+
+    /// The job table shared with every session of this index.
+    pub(crate) fn jobs(&self) -> &Arc<JobLocks> {
+        &self.jobs
     }
 
     pub(crate) fn staging_dir(&self) -> &Path {
@@ -184,6 +208,20 @@ impl Index {
     /// The write actor. Clone the handle to submit work from another thread.
     pub(crate) fn writer(&self) -> &IndexWriter {
         &self.writer
+    }
+
+    /// Whether `other` shares this index's writer, filesystem, job locks and scratch directory.
+    #[cfg(test)]
+    pub(crate) fn shares_state_with(&self, other: &Index) -> bool {
+        self.writer.same_actor(&other.writer)
+            && Arc::ptr_eq(&self.fs, &other.fs)
+            && Arc::ptr_eq(&self.jobs, &other.jobs)
+            && self.staging_dir == other.staging_dir
+            && match (&self._scratch, &other._scratch) {
+                (Some(first), Some(second)) => Arc::ptr_eq(first, second),
+                (None, None) => true,
+                _ => false,
+            }
     }
 
     /// Runs SQL that changes the database on the writer thread (for tests that build fixtures).
@@ -247,6 +285,19 @@ fn owned_values(params: &[&dyn rusqlite::ToSql]) -> Result<Vec<rusqlite::types::
             _ => Err(Error::System("unsupported test parameter".into())),
         })
         .collect()
+}
+
+/// A read-only WAL connection to the index database.
+fn open_reader(path: &Path) -> Result<Connection> {
+    let reader = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    reader.busy_timeout(std::time::Duration::from_secs(5))?;
+    reader.pragma_update(None, "query_only", true)?;
+    Ok(reader)
 }
 
 /// Current time as Unix seconds.
@@ -870,5 +921,88 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_session_shares_the_state_of_its_index_and_sees_its_writes() {
+        let index = Index::open_in_memory().unwrap();
+        let session = index.session().unwrap();
+        assert!(index.shares_state_with(&session));
+        assert!(session.shares_state_with(&index));
+        let other = Index::open_in_memory().unwrap();
+        assert!(!index.shares_state_with(&other));
+
+        // Each side reads what the other committed, through its own read connection.
+        add_volume(&index, 1);
+        session.record_volume_sample(VolumeId(1), 100, 40).unwrap();
+        let count = |index: &Index| -> i64 {
+            index
+                .connection()
+                .query_row("SELECT COUNT(*) FROM volume_samples", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!((count(&index), count(&session)), (1, 1));
+    }
+
+    #[test]
+    fn a_session_works_on_another_thread_while_the_index_stays_here() {
+        let index = Index::open_in_memory().unwrap();
+        let session = index.session().unwrap();
+        let volumes = std::thread::spawn(move || {
+            session
+                .insert_volume(
+                    &crate::volume::VolumeSnapshot::new("/m/a").with_strong_id("a"),
+                    crate::volume::Confidence::Strong,
+                )
+                .unwrap();
+            session.volumes().unwrap().len()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(volumes, 1);
+        assert_eq!(index.volumes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_scratch_directory_outlives_every_session_and_goes_with_the_last_one() {
+        for first_to_go in ["index", "session"] {
+            let index = Index::open_in_memory().unwrap();
+            let session = index.session().unwrap();
+            let second_session = session.session().unwrap();
+            let scratch = index.staging_dir().parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(index.staging_dir()).unwrap();
+            std::fs::write(index.staging_dir().join("leftover.sqlite"), b"x").unwrap();
+
+            // Whichever of the first two goes first, the third still holds the directory.
+            match first_to_go {
+                "index" => {
+                    drop(index);
+                    drop(session);
+                }
+                _ => {
+                    drop(session);
+                    drop(index);
+                }
+            }
+            // Somebody still holds the directory: it is there, and the database still answers.
+            assert!(scratch.join("index.db").exists(), "{first_to_go}");
+            assert_eq!(second_session.volumes().unwrap().len(), 0);
+
+            drop(second_session);
+            assert!(
+                !scratch.exists(),
+                "{first_to_go}: {scratch:?} must be removed"
+            );
+        }
+    }
+
+    #[test]
+    fn sessions_of_a_file_index_do_not_remove_anything() {
+        let temp = TempDir::new("session-file");
+        let index = Index::open(temp.0.join("index.db")).unwrap();
+        let session = index.session().unwrap();
+        drop(index);
+        drop(session);
+        assert!(temp.0.join("index.db").exists());
     }
 }

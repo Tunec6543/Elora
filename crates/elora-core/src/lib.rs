@@ -5,6 +5,7 @@
 //! stopped through [`progress::CancelToken`].
 
 pub mod category;
+pub mod coordinator;
 pub mod device_error;
 pub mod device_watch;
 pub mod duplicates;
@@ -12,6 +13,7 @@ pub mod error;
 pub mod format;
 pub mod fs;
 pub mod index;
+pub mod jobs;
 pub mod lease_guard;
 pub mod progress;
 pub mod scan;

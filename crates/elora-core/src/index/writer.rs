@@ -83,6 +83,12 @@ impl IndexWriter {
         })
     }
 
+    /// Whether both handles belong to the same actor.
+    #[cfg(test)]
+    pub(crate) fn same_actor(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     fn submit(&self, command: Command) -> Result<()> {
         self.inner
             .sender

@@ -47,6 +47,7 @@ use crate::index::{
     Index, RootInfo, SampleCheck, StageGuard, StageMetadata, StageStore, StagedChild,
     StagedChildKind, StagedDirectory, from_sql_integer, to_sql_integer, unix_now,
 };
+use crate::jobs::{JobKind, JobPermit};
 use crate::lease_guard::{EpochCheck, LeaseVerdict, ScanGuard};
 use crate::progress::{CancelToken, ProgressSink};
 use crate::scan_status::InterruptReason;
@@ -582,6 +583,36 @@ impl Index {
         guard: &dyn ScanGuard,
     ) -> Result<ScanSummary> {
         cancel.check()?;
+        // One job per volume. A refused scan returns here, before it reads, writes or touches the
+        // filesystem. The permit is released when `scan_locked` returns or unwinds.
+        let permit = self.jobs().try_acquire(lease.volume_id, JobKind::Scan)?;
+        self.scan_locked(
+            permit,
+            ScanRequest {
+                lease,
+                scope,
+                options,
+                progress,
+                cancel,
+                guard,
+            },
+        )
+    }
+
+    /// The body of [`scan`](Self::scan), run while holding the volume's permit.
+    pub(crate) fn scan_locked(
+        &mut self,
+        _permit: JobPermit,
+        request: ScanRequest<'_>,
+    ) -> Result<ScanSummary> {
+        let ScanRequest {
+            lease,
+            scope,
+            options,
+            progress,
+            cancel,
+            guard,
+        } = request;
         let requested = normalize_scope(scope)?;
         self.volume(lease.volume_id)?
             .ok_or(Error::VolumeNotFound(lease.volume_id.0))?;
@@ -594,11 +625,12 @@ impl Index {
         // Every worker of this scan, and one probe thread, might have to be abandoned: reserve that
         // capacity now, before anything is written. Unused slots go back when the scan ends.
         let threads = worker_count(options.threads);
-        let reservation = self.abandon_ledger().reserve(threads + 1).ok_or_else(|| {
+        let ledger = self.abandon_ledger(lease.volume_id);
+        let reservation = ledger.reserve(threads + 1).ok_or_else(|| {
             Error::from(io::Error::other(format!(
-                "scan not started: {} scan threads from earlier scans are still blocked in OS calls (limit {})",
-                self.abandoned_workers(),
-                self.abandon_ledger().cap(),
+                "scan not started: {} scan threads from earlier scans of this volume are still blocked in OS calls (limit {})",
+                ledger.live(),
+                ledger.cap(),
             )))
         })?;
 
@@ -725,10 +757,14 @@ impl Index {
         let scope = scope.to_string();
         self.writer().call(move |connection| {
             let transaction = connection.transaction()?;
-            // A previous process may have died mid-scan.
+            // A scan of this volume that is still marked running cannot be alive: the volume's
+            // job permit is held by this very scan. Its process died mid-scan. Other volumes'
+            // scans are none of this scan's business.
             transaction.execute(
-                "UPDATE scans SET status = 'failed', finished_at = ?1 WHERE status = 'running'",
-                [unix_now()],
+                "UPDATE scans SET status = 'failed', finished_at = ?1
+                 WHERE status = 'running'
+                   AND root_id IN (SELECT id FROM roots WHERE volume_id = ?2)",
+                rusqlite::params![unix_now(), volume_id.0],
             )?;
             transaction.execute(
                 "INSERT OR IGNORE INTO roots (volume_id, relative_path, added_at) VALUES (?1, ?2, ?3)",
@@ -775,7 +811,7 @@ impl Index {
         cancel: &CancelToken,
     ) -> Result<ScanSummary> {
         let fs = Arc::clone(self.fs());
-        let ledger = Arc::clone(self.abandon_ledger());
+        let ledger = self.abandon_ledger(volume_id);
         let staging_dir = self.staging_dir().to_path_buf();
 
         // Device monitoring stays active while the filesystem is scanned. The main database
@@ -857,7 +893,7 @@ impl Index {
                                 break;
                             }
                         }
-                        let staged = match staged_directory(&root, listing) {
+                        let staged = match staged_directory(root, listing) {
                             Ok(staged) => staged,
                             Err(error) => {
                                 outcome = Err(error);
@@ -1158,6 +1194,16 @@ fn apply_stage_in(
     plan.check_epoch()?;
     transaction.commit()?;
     Ok(summary)
+}
+
+/// Everything `Index::scan` was asked to do, so the permit-holding body takes few arguments.
+pub(crate) struct ScanRequest<'a> {
+    pub(crate) lease: &'a VolumeLease,
+    pub(crate) scope: &'a Path,
+    pub(crate) options: &'a ScanOptions,
+    pub(crate) progress: &'a dyn ProgressSink<ScanProgress>,
+    pub(crate) cancel: &'a CancelToken,
+    pub(crate) guard: &'a dyn ScanGuard,
 }
 
 /// What `apply_stage` needs to know about the scan whose stage it replays.
@@ -1857,7 +1903,43 @@ mod tests {
     }
 
     #[test]
-    fn stale_running_scans_are_marked_failed_on_the_next_scan() {
+    fn a_stale_running_scan_of_the_same_volume_is_marked_failed_by_the_next_scan() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        scan(&mut index, &tree.0).unwrap();
+        // A scan of this volume that nobody is running any more (its process died).
+        index
+            .test_execute(
+                "INSERT INTO scans (root_id, started_at)
+                 SELECT id, 0 FROM roots WHERE relative_path = ''",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM scans WHERE status = 'running'"
+            ),
+            1
+        );
+
+        scan(&mut index, &tree.0).unwrap();
+
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM scans WHERE status = 'running'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(&index, "SELECT COUNT(*) FROM scans WHERE status = 'failed'"),
+            1
+        );
+    }
+
+    #[test]
+    fn a_scan_never_touches_the_running_scans_of_other_volumes() {
         let tree = sample_tree();
         let mut index = Index::open_in_memory().unwrap();
         index
@@ -1869,17 +1951,20 @@ mod tests {
         index
             .test_execute("INSERT INTO scans (root_id, started_at) VALUES (1, 0)", &[])
             .unwrap();
+
         scan(&mut index, &tree.0).unwrap();
+
+        // Volume 1 is still being scanned, as far as this scan can tell.
         assert_eq!(
             count(
                 &index,
-                "SELECT COUNT(*) FROM scans WHERE status = 'running'"
+                "SELECT COUNT(*) FROM scans WHERE id = 1 AND status = 'running'"
             ),
-            0
+            1
         );
         assert_eq!(
             count(&index, "SELECT COUNT(*) FROM scans WHERE status = 'failed'"),
-            1
+            0
         );
     }
 

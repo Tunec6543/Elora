@@ -1,3 +1,4 @@
+use crate::jobs::JobKind;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -64,6 +65,11 @@ pub enum Error {
     IndexChanged {
         volume_id: i64,
     },
+    /// Another job already runs on the volume; nothing was started or written.
+    VolumeBusy {
+        volume_id: i64,
+        running: JobKind,
+    },
 }
 
 impl Error {
@@ -127,6 +133,12 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "a different device was found where volume {volume_id} was when the scan finished"
+                )
+            }
+            Self::VolumeBusy { volume_id, running } => {
+                write!(
+                    f,
+                    "volume {volume_id} is busy: a {running} is already running"
                 )
             }
             Self::IndexChanged { volume_id } => {
@@ -199,10 +211,18 @@ mod tests {
         let stale = Error::LeaseStale { volume_id: 5 };
         let changed = Error::IdentityChanged { volume_id: 6 };
         let moved = Error::IndexChanged { volume_id: 7 };
+        let busy = Error::VolumeBusy {
+            volume_id: 8,
+            running: JobKind::Scan,
+        };
+        assert_eq!(
+            busy.to_string(),
+            "volume 8 is busy: a scan is already running"
+        );
         assert!(stale.to_string().contains("volume 5"));
         assert!(changed.to_string().contains("volume 6"));
         assert!(moved.to_string().contains("volume 7"));
-        for error in [&stale, &changed, &moved] {
+        for error in [&stale, &changed, &moved, &busy] {
             assert_eq!(error.device_error_class(), None);
             assert!(!error.is_definitive_device_loss() && !error.is_suspected_device_loss());
         }

@@ -19,7 +19,11 @@ use std::time::SystemTime;
 pub use file_id::FileId;
 
 #[cfg(test)]
+mod concurrent_scans;
+#[cfg(test)]
 pub(crate) mod fake;
+#[cfg(test)]
+mod job_locks;
 #[cfg(test)]
 mod scenarios;
 #[cfg(test)]

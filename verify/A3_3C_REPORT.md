@@ -27,14 +27,10 @@
 - Mutation check: removing the generation comparison or the pre-commit check makes 3 of the new tests fail.
 - Clippy not run on Linux (not installable there). Raw output: `verify/a3_3c_linux.txt`.
 
-## Windows
-Not verified. Please run `cargo test -p elora-core --locked`, `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked`.
-Expected test total: 267 - 3 (`#[cfg(unix)]` tests in scan.rs) = 264.
-
-```
-Windows tests:  (pending)
-Windows clippy: (pending)
-```
+## Windows (reported by the user)
+`cargo test -p elora-core --locked`: **264 passed; 0 failed; 0 ignored** (finished in 12.84 s), equal to the expected
+267 - 3 (`#[cfg(unix)]` tests in scan.rs). `cargo fmt --check` and Clippy output were not supplied and are not recorded here.
+A3.3c is CLOSED.
 
 ## Open items
 - The application must keep an `EpochBoard` (or its own `EpochCheck`) current and return it from its guard; no production
