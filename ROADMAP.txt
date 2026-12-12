@@ -29,6 +29,7 @@ The old prototype (eloraPrototype) is reference only.
 - Sandbox: Rust 1.97 from apt (cargo-1.97, rustc-1.97, rustdoc-1.97; symlink them to
   cargo/rustc/rustdoc in a PATH dir). Use --locked. Since A3.4 rustfmt and Clippy also install there
   (apt: rustfmt-1.97, rust-1.97-clippy; binaries in /usr/lib/rust-1.97/bin).
+  The workspace requires Rust 1.89 (rust-version; File::try_lock for the process lock).
 
 
 3. DONE
@@ -172,8 +173,7 @@ A3.3c Writer-side validation: epoch check and index_generation. CLOSED.
      Details: verify/A3_3C_REPORT.md. Linux: 267 passed, 0 failed (verified).
      Windows: 264 passed, 0 failed (reported by the user, finished in 12.84 s).
 
-A3.4 Per-volume job lock and concurrent scans (A3.4a, A3.4b, A3.4c). IMPLEMENTED, awaiting Windows
-     verification and approval to close. Plan: verify/A3_4_PLAN.md. Report: verify/A3_4_REPORT.md.
+A3.4 Per-volume job lock and concurrent scans (A3.4a, A3.4b, A3.4c). CLOSED. Plan: verify/A3_4_PLAN.md. Report: verify/A3_4_REPORT.md.
      a) JobLocks/JobPermit (jobs.rs): one job per volume, try_acquire never waits, Error::VolumeBusy
         before anything is read or written; the permit is released on success, error, cancel and
         panic. begin_scan's stale-running sweep is scoped to the scanned volume (no global sweep).
@@ -184,7 +184,26 @@ A3.4 Per-volume job lock and concurrent scans (A3.4a, A3.4b, A3.4c). IMPLEMENTED
         join, panic -> Error::System; dropping a job or the coordinator cancels and joins.
      Linux: 296 passed, 0 failed (verified); rustfmt clean; Clippy: no new warnings (lib 1, lib test
      2, examples 5 + 8, all pre-existing; one needless borrow added by A3.3b was fixed).
-     Windows: pending (expected 293 = 296 minus the 3 cfg(unix) tests).
+     Windows: 293 passed, 0 failed (reported by the user, finished in 13.99 s).
+
+A3.5 Staging policy, process lock, startup recovery (A3.5a, A3.5b, A3.5c). IMPLEMENTED, awaiting
+     Windows verification and approval to close. Plan: verify/A3_5_PLAN.md. Report:
+     verify/A3_5_REPORT.md.
+     a) staging_policy.rs: preflight (free space >= max(256 MB, 2 x estimate), 64 B per entry, from
+        the last completed scan of the root or used bytes / 64 KiB), 4 GiB cap enforced by SQLite
+        (max_page_count), Error::StagingFull, interrupt reason 'staging_full' (migration 0006),
+        location check (staging never inside the scanned directory; never on a scanned volume that
+        is not a known fixed disk; an undeterminable location is refused). A refusal before the
+        scan writes nothing; a cap or disk-full during the scan leaves the index untouched.
+     b) index/process_lock.rs: '<db>.lock' held with File::try_lock for the life of the index and its
+        sessions, taken before the database is opened, migrated or recovered; Error::AlreadyRunning.
+     c) index/recovery.rs: on open (never in sessions or throw-away indexes), after the lock and the
+        migrations: every 'running' scan becomes 'failed'; stage files of ours (strict name match)
+        are deleted, nothing else; retained stages are swept, never replayed.
+     rust-version raised to 1.89; the Clippy findings this enabled (collapsible if, is_multiple_of) were
+     fixed in 4 older lines, without any lint suppression.
+     Linux: 328 passed, 0 failed (verified); rustfmt clean; Clippy at the pre-A3.5 baseline.
+     Windows: pending (expected 325 = 328 minus the 3 cfg(unix) tests).
 
 
 4. PHASE A - MULTI-VOLUME (mandatory before elora-engine)
@@ -224,16 +243,15 @@ A3  Staged scan and writer actor (needs A1 and A2). Design accepted in six parts
        WAL connections. Applies a stage in one short BEGIN IMMEDIATE transaction, bumps
        volumes.index_generation, marks the scan completed, deletes the stage.
        A3.3a, A3.3b and A3.3c CLOSED (part 3 and the in-writer half of part 6 are done; migration
-       0005). A3.4 IMPLEMENTED. NEXT: A3.5 (staging policy, startup sweep, process lock) after
-       approval.
+       0005). A3.4 CLOSED. A3.5 IMPLEMENTED (all of A3 part 5). NEXT: A4b (remaining tests and Phase A
+       exit criteria) after approval.
     4. Per-volume job lock: one job per volume, different volumes scan concurrently; scan and
-       cleanup on one volume are mutually exclusive. A3.4a, A3.4b and A3.4c IMPLEMENTED (see A3.4 above), awaiting
-       Windows verification and approval to close.
+       cleanup on one volume are mutually exclusive. CLOSED in A3.4 (see above).
     5. Staging directory with free-space preflight max(256 MB, 2x estimate), hard cap default
        4 GB (configurable), startup cleanup, process lock file (single instance), stale running
-       scans marked failed at startup. OPEN.
+       scans marked failed at startup. IMPLEMENTED in A3.5 (see above), awaiting Windows verification.
     6. VolumeLease epoch plus volumes.index_generation validation; A1 fingerprint and sample
-       checks kept. OPEN.
+       checks kept. CLOSED in A3.3c.
     Constraints:
     - First-scan free-space estimates are heuristic, not guaranteed capacity; monitor actual
       staging size and handle StagingFull without modifying the existing index.
@@ -299,11 +317,10 @@ E  React + TypeScript + Tailwind UI
 
 7. NEXT ACTION
 --------------
-A2 is closed. A3.1, A3.2 and A3.3 (a, b, c) are closed. A3.4 (per-volume job lock, sessions,
-concurrent scans) is implemented and verified on Linux; it waits for Windows results and the
-user's approval to close.
-Open in A3: part 5 (A3.5 staging policy, startup sweep, process lock). A4b (remaining tests and
-Phase A exit criteria) is also open. Phase A is NOT complete. Do not start elora-engine (phase B)
-before Phase A is complete.
-NEXT ACTION: run the Windows checks for A3.4, then approve closing A3.4 and starting A3.5.
-Do not implement A3.5 until the user explicitly approves it.
+A2 is closed. A3.1 to A3.4 are closed. A3.5 (staging policy, process lock, startup recovery) is
+implemented and verified on Linux; it waits for Windows results and the user's approval to close.
+With A3.5 every part of the accepted A3 design is implemented. A4b (remaining tests and Phase A
+exit criteria: crash, kill and long-running checks) is the last open item of Phase A. Phase A is
+NOT complete until A3.5 and A4b are closed. Do not start elora-engine (phase B) before that.
+NEXT ACTION: run the Windows checks for A3.5, then approve closing A3.5 and planning A4b.
+Do not start A4b until the user explicitly approves it.

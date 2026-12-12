@@ -28,6 +28,8 @@ mod job_locks;
 mod scenarios;
 #[cfg(test)]
 mod stage_cleanup;
+#[cfg(test)]
+mod staging_limits;
 
 /// What an entry is. Symbolic links are reported as such, never followed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

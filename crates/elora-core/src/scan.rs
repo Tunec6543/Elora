@@ -41,18 +41,21 @@ use crate::device_watch::{
     DEFAULT_HANG_CAP, DEFAULT_PROBE_TIMEOUT, DEFAULT_READ_TIMEOUT, DEFAULT_SUSPECT_THRESHOLD,
     DeviceWatch, Fault,
 };
+use crate::error::StagingLimit;
 use crate::fs::{FileKind, Fs};
 use crate::index::Sampled;
 use crate::index::{
     Index, RootInfo, SampleCheck, StageGuard, StageMetadata, StageStore, StagedChild,
-    StagedChildKind, StagedDirectory, from_sql_integer, to_sql_integer, unix_now,
+    StagedChildKind, StagedDirectory, from_sql_integer, is_stage_full, to_sql_integer, unix_now,
 };
 use crate::jobs::{JobKind, JobPermit};
 use crate::lease_guard::{EpochCheck, LeaseVerdict, ScanGuard};
 use crate::progress::{CancelToken, ProgressSink};
 use crate::scan_status::InterruptReason;
 use crate::scan_workers::{Pool, Reservation, worker_count};
+use crate::staging_policy::{check_staging_location, estimate_entries};
 use crate::volume::VolumeId;
+use crate::volume::VolumeInfo;
 use crate::volume::registry::VolumeLease;
 use crate::volume::scope::{normalize_scope, scope_to_path, scopes_equal, scopes_overlap};
 use crate::{Error, Result};
@@ -523,7 +526,7 @@ impl Writer<'_> {
             }
 
             self.processed += 1;
-            if self.processed % self.interval == 0 {
+            if self.processed.is_multiple_of(self.interval) {
                 cancel.check()?;
                 progress.report(snapshot(&self.summary));
             }
@@ -614,7 +617,8 @@ impl Index {
             guard,
         } = request;
         let requested = normalize_scope(scope)?;
-        self.volume(lease.volume_id)?
+        let volume = self
+            .volume(lease.volume_id)?
             .ok_or(Error::VolumeNotFound(lease.volume_id.0))?;
         let existing = self.find_scope(lease.volume_id, &requested)?;
         // Keep the stored spelling of a scope that already exists (case may differ on Windows).
@@ -677,6 +681,9 @@ impl Index {
             Sampled::Check(_) => {}
         }
 
+        // The staging rules (location, free space): a refusal here has written nothing.
+        self.preflight_staging(lease, &volume, &root, &scope_key)?;
+
         let (root_id, scan_id, generation) = self.begin_scan(lease.volume_id, &scope_key)?;
         let result = self.run_scan(
             lease,
@@ -714,6 +721,9 @@ impl Index {
                     Error::IndexChanged { .. } => self
                         .interrupt_scan(scan_id, lease.volume_id, InterruptReason::IndexChanged)
                         .unwrap_or(false),
+                    Error::StagingFull { .. } => self
+                        .interrupt_scan(scan_id, lease.volume_id, InterruptReason::StagingFull)
+                        .unwrap_or(false),
                     _ => false,
                 };
                 if !interrupted {
@@ -749,6 +759,59 @@ impl Index {
             }
         }
         Ok(None)
+    }
+
+    /// Checks that this scan's stage may be written where staging is configured: not inside the
+    /// scanned directory, not on a scanned volume that may vanish, and with enough free space
+    /// (see `staging_policy`). Touches nothing. If the free space of the staging disk cannot be
+    /// told, the scan goes ahead and the cap still limits its stage.
+    fn preflight_staging(
+        &self,
+        lease: &VolumeLease,
+        volume: &VolumeInfo,
+        root: &Path,
+        scope_key: &str,
+    ) -> Result<()> {
+        let volume_id = lease.volume_id;
+        check_staging_location(
+            volume_id.0,
+            self.staging_dir(),
+            &lease.mount_point,
+            root,
+            volume.media,
+            &|path| path.canonicalize(),
+        )?;
+        let Some(available) = self.free_space().available(self.staging_dir()) else {
+            return Ok(());
+        };
+        let previous_files: Option<u64> = self
+            .connection()
+            .query_row(
+                "SELECT s.file_count FROM scans s JOIN roots r ON r.id = s.root_id
+                 WHERE r.volume_id = ?1 AND r.relative_path = ?2 AND s.status = 'completed'
+                 ORDER BY s.id DESC LIMIT 1",
+                rusqlite::params![volume_id.0, scope_key],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .and_then(|files| u64::try_from(files).ok());
+        let used_bytes = self
+            .volume_samples(volume_id, 1)?
+            .last()
+            .map(|sample| sample.total_bytes.saturating_sub(sample.available_bytes));
+        let needed = self
+            .staging_policy()
+            .required_free_bytes(estimate_entries(previous_files, used_bytes));
+        if available < needed {
+            return Err(Error::StagingFull {
+                volume_id: volume_id.0,
+                limit: StagingLimit::FreeSpace {
+                    needed_bytes: needed,
+                    available_bytes: available,
+                },
+            });
+        }
+        Ok(())
     }
 
     /// Creates the scan row (and the root, if new). Also returns the volume's `index_generation` as
@@ -846,6 +909,8 @@ impl Index {
                 volume_id: volume_id.0,
             },
         )?);
+        let cap_bytes = self.staging_policy().cap_bytes;
+        stage.limit_size(cap_bytes)?;
 
         let mut outcome: Result<()> = Ok(());
         let mut handles = Vec::with_capacity(threads);
@@ -901,7 +966,7 @@ impl Index {
                             }
                         };
                         if let Err(error) = stage.append_directory(&staged) {
-                            outcome = Err(error);
+                            outcome = Err(staging_error(volume_id, cap_bytes, error));
                             break;
                         }
                     }
@@ -935,13 +1000,13 @@ impl Index {
         shared.wake.notify_all();
         let mut worker_panic = None;
         for (handle, joinable) in handles.into_iter().zip(joinable) {
-            if let Some(handle) = handle {
-                if joinable {
-                    if let Err(payload) = handle.join() {
-                        worker_panic.get_or_insert(payload);
-                    }
-                }
-                // else: abandoned; the thread ends on its own when the OS call returns.
+            // A worker that is not joinable was abandoned: its thread ends on its own when the OS
+            // call returns.
+            if let Some(handle) = handle
+                && joinable
+                && let Err(payload) = handle.join()
+            {
+                worker_panic.get_or_insert(payload);
             }
         }
         if let Some(payload) = worker_panic {
@@ -970,7 +1035,9 @@ impl Index {
             }
         }
 
-        stage.complete()?;
+        stage
+            .complete()
+            .map_err(|error| staging_error(volume_id, cap_bytes, error))?;
         let plan = ApplyPlan {
             stage_path: stage.path().to_path_buf(),
             root: root.to_path_buf(),
@@ -1244,6 +1311,21 @@ impl ProgressSink<ScanProgress> for EmitSink<'_> {
     }
 }
 
+/// A stage write that failed because the stage cannot grow (its cap, or a full disk) becomes
+/// `StagingFull`; anything else stays as it is.
+fn staging_error(volume_id: VolumeId, cap_bytes: u64, error: Error) -> Error {
+    if is_stage_full(&error) {
+        Error::StagingFull {
+            volume_id: volume_id.0,
+            limit: StagingLimit::Cap {
+                limit_bytes: cap_bytes,
+            },
+        }
+    } else {
+        error
+    }
+}
+
 /// Whether a completed stage whose apply failed is kept for the startup sweep instead of being
 /// removed at once. Cancellation and device loss end the scan for good, so their stage is
 /// worthless; a database, I/O or internal failure says nothing against the stage itself.
@@ -1255,6 +1337,7 @@ fn completed_stage_is_recoverable(error: &Error) -> bool {
             | Error::LeaseStale { .. }
             | Error::IdentityChanged { .. }
             | Error::IndexChanged { .. }
+            | Error::StagingFull { .. }
     )
 }
 

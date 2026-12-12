@@ -19,6 +19,7 @@ pub mod progress;
 pub mod scan;
 pub mod scan_status;
 pub mod scan_workers;
+pub mod staging_policy;
 pub mod volume;
 pub mod volumes;
 

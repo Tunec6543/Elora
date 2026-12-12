@@ -53,6 +53,9 @@ pub enum InterruptReason {
     /// The volume's index was changed by someone else (its `index_generation` moved) while the
     /// scan was running, so the staged result was refused instead of being applied on top of it.
     IndexChanged,
+    /// The scan's stage outgrew the staging cap or the staging disk filled up. The index is
+    /// untouched.
+    StagingFull,
 }
 
 impl InterruptReason {
@@ -63,6 +66,7 @@ impl InterruptReason {
             Self::LeaseStale => "lease_stale",
             Self::IdentityChanged => "identity_changed",
             Self::IndexChanged => "index_changed",
+            Self::StagingFull => "staging_full",
         }
     }
 
@@ -73,6 +77,7 @@ impl InterruptReason {
             "lease_stale" => Some(Self::LeaseStale),
             "identity_changed" => Some(Self::IdentityChanged),
             "index_changed" => Some(Self::IndexChanged),
+            "staging_full" => Some(Self::StagingFull),
             _ => None,
         }
     }
@@ -99,7 +104,7 @@ mod tests {
         );
         assert_eq!(ScanStatus::parse("paused"), None);
         assert_eq!(ScanStatus::parse(""), None);
-        assert_eq!(InterruptReason::parse("staging_full"), None);
+        assert_eq!(InterruptReason::parse("staging_overflow"), None);
     }
 
     #[test]
@@ -109,6 +114,7 @@ mod tests {
             (InterruptReason::LeaseStale, "lease_stale"),
             (InterruptReason::IdentityChanged, "identity_changed"),
             (InterruptReason::IndexChanged, "index_changed"),
+            (InterruptReason::StagingFull, "staging_full"),
         ] {
             assert_eq!(reason.as_str(), text);
             assert_eq!(InterruptReason::parse(text), Some(reason));

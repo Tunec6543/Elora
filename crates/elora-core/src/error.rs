@@ -70,6 +70,35 @@ pub enum Error {
         volume_id: i64,
         running: JobKind,
     },
+    /// The staging area cannot take this scan (see [`StagingLimit`]). The existing index is
+    /// untouched. When a scan had already started, its row is `interrupted` with reason
+    /// `staging_full`; a refusal before the start writes nothing.
+    StagingFull {
+        volume_id: i64,
+        limit: StagingLimit,
+    },
+    /// The staging directory cannot be used for this volume (it lies where the scan would see or
+    /// depend on it), or that could not be established. Nothing was started or written.
+    StagingLocation {
+        volume_id: i64,
+        reason: String,
+    },
+    /// Another instance already uses this index database (its lock file is held).
+    AlreadyRunning {
+        lock_path: PathBuf,
+    },
+}
+
+/// Which staging limit stopped a scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StagingLimit {
+    /// Refused before the scan: the staging disk has less free space than the scan needs.
+    FreeSpace {
+        needed_bytes: u64,
+        available_bytes: u64,
+    },
+    /// The stage grew past the cap, or the staging disk filled up while it was written.
+    Cap { limit_bytes: u64 },
 }
 
 impl Error {
@@ -141,6 +170,27 @@ impl fmt::Display for Error {
                     "volume {volume_id} is busy: a {running} is already running"
                 )
             }
+            Self::StagingFull { volume_id, limit } => match limit {
+                StagingLimit::FreeSpace {
+                    needed_bytes,
+                    available_bytes,
+                } => write!(
+                    f,
+                    "not enough staging space to scan volume {volume_id}: {needed_bytes} bytes needed, {available_bytes} available"
+                ),
+                StagingLimit::Cap { limit_bytes } => write!(
+                    f,
+                    "the staging area filled up while scanning volume {volume_id} (limit {limit_bytes} bytes)"
+                ),
+            },
+            Self::StagingLocation { volume_id, reason } => {
+                write!(f, "cannot stage the scan of volume {volume_id}: {reason}")
+            }
+            Self::AlreadyRunning { lock_path } => write!(
+                f,
+                "another instance is already using this index (locked: {})",
+                lock_path.display()
+            ),
             Self::IndexChanged { volume_id } => {
                 write!(
                     f,
@@ -211,6 +261,21 @@ mod tests {
         let stale = Error::LeaseStale { volume_id: 5 };
         let changed = Error::IdentityChanged { volume_id: 6 };
         let moved = Error::IndexChanged { volume_id: 7 };
+        let full = Error::StagingFull {
+            volume_id: 9,
+            limit: StagingLimit::Cap { limit_bytes: 4096 },
+        };
+        assert!(full.to_string().contains("volume 9"));
+        assert!(full.to_string().contains("4096"));
+        let location = Error::StagingLocation {
+            volume_id: 10,
+            reason: "inside the scanned directory".into(),
+        };
+        assert!(location.to_string().contains("volume 10"));
+        let running = Error::AlreadyRunning {
+            lock_path: PathBuf::from("/data/index.db.lock"),
+        };
+        assert!(running.to_string().contains("index.db.lock"));
         let busy = Error::VolumeBusy {
             volume_id: 8,
             running: JobKind::Scan,
@@ -222,7 +287,7 @@ mod tests {
         assert!(stale.to_string().contains("volume 5"));
         assert!(changed.to_string().contains("volume 6"));
         assert!(moved.to_string().contains("volume 7"));
-        for error in [&stale, &changed, &moved, &busy] {
+        for error in [&stale, &changed, &moved, &busy, &full, &location, &running] {
             assert_eq!(error.device_error_class(), None);
             assert!(!error.is_definitive_device_loss() && !error.is_suspected_device_loss());
         }

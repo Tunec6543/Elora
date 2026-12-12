@@ -145,7 +145,7 @@ fn the_permit_is_released_after_a_panic_and_the_next_scan_recovers_the_volume() 
 
 // ---- sessions share the job locks, the budgets and the filesystem (A3.4b) ----
 
-fn second_volume(rig: &Rig) -> VolumeLease {
+pub(super) fn second_volume(rig: &Rig) -> VolumeLease {
     let device = rig.fs.add_device();
     let mount = PathBuf::from("/m/sd");
     rig.fs.mount(device, &mount);

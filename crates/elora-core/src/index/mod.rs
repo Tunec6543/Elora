@@ -11,7 +11,9 @@
 
 mod interrupt;
 mod migrations;
+mod process_lock;
 pub(crate) mod queries;
+mod recovery;
 mod sample;
 mod staging;
 mod volumes;
@@ -25,24 +27,27 @@ use rusqlite::{Connection, OpenFlags};
 use crate::fs::{Fs, RealFs};
 use crate::jobs::JobLocks;
 use crate::scan_workers::AbandonLedger;
+use crate::staging_policy::{FreeSpace, StagingPolicy, SystemFreeSpace};
 use crate::{Error, Result};
+use process_lock::ProcessLock;
 
 pub use migrations::LATEST_VERSION;
 pub use queries::{Change, ChangeKind, LargeFile};
 pub(crate) use sample::Sampled;
 pub use sample::{SAMPLE_SIZE, SampleCheck};
-pub(crate) use staging::StageGuard;
 pub use staging::{
     CompletedStage, StageMetadata, StageReader, StageStore, StagedChild, StagedChildKind,
     StagedDirectory,
 };
+pub(crate) use staging::{StageGuard, is_stage_full};
 pub use volumes::{RootInfo, VolumeSample};
 pub(crate) use writer::IndexWriter;
 
 #[derive(Debug)]
 pub struct Index {
     // Field order is the drop order: the read connection closes first, then the writer thread is
-    // joined and its connection closes, and only then is a scratch directory removed.
+    // joined and its connection closes, then a scratch directory is removed, and only then is the
+    // process lock released: nobody else can open the database while this one still has it open.
     /// Read-only connection for queries (see `connection`).
     reader: Connection,
     /// The actor that owns the only write connection.
@@ -57,6 +62,13 @@ pub struct Index {
     /// The private directory of an `open_in_memory` index; removed when the last index (or
     /// session) that shares it is dropped.
     _scratch: Option<Arc<ScratchDir>>,
+    /// What a scan's stage may use (see `staging_policy`); copied into sessions.
+    staging_policy: StagingPolicy,
+    /// Where the staging disk's free space comes from.
+    free_space: Arc<dyn FreeSpace>,
+    /// The single-instance lock of the database file, shared with every session; `None` for
+    /// throw-away indexes, whose files are private.
+    _process_lock: Option<Arc<ProcessLock>>,
 }
 
 /// A private temporary directory holding the database, its WAL files and the staging directory of
@@ -104,7 +116,12 @@ impl Index {
         path: impl AsRef<Path>,
         staging_dir: impl AsRef<Path>,
     ) -> Result<Self> {
-        Self::init(path.as_ref(), staging_dir.as_ref().to_path_buf(), None)
+        Self::init(
+            path.as_ref(),
+            staging_dir.as_ref().to_path_buf(),
+            None,
+            true,
+        )
     }
 
     /// A throw-away index for tests and tooling. It is a regular WAL database in a private
@@ -114,10 +131,22 @@ impl Index {
         let scratch = ScratchDir::create()?;
         let database = scratch.0.join("index.db");
         let staging_dir = scratch.0.join("staging");
-        Self::init(&database, staging_dir, Some(Arc::new(scratch)))
+        Self::init(&database, staging_dir, Some(Arc::new(scratch)), false)
     }
 
-    fn init(path: &Path, staging_dir: PathBuf, scratch: Option<Arc<ScratchDir>>) -> Result<Self> {
+    /// Opens the database. With `locked` (every real index) the process lock comes first: before
+    /// the database is opened, migrated or recovered, so a second instance changes nothing.
+    fn init(
+        path: &Path,
+        staging_dir: PathBuf,
+        scratch: Option<Arc<ScratchDir>>,
+        locked: bool,
+    ) -> Result<Self> {
+        let process_lock = if locked {
+            Some(Arc::new(ProcessLock::acquire(path)?))
+        } else {
+            None
+        };
         let mut connection = Connection::open(path)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", true)?;
@@ -132,6 +161,9 @@ impl Index {
         }
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         migrations::migrate(&mut connection)?;
+        if locked {
+            recovery::recover_after_crash(&connection, &staging_dir)?;
+        }
 
         // The reader is opened after the migrations, so it sees the final schema.
         let reader = open_reader(path)?;
@@ -144,6 +176,9 @@ impl Index {
             staging_dir,
             database_path: path.to_path_buf(),
             _scratch: scratch,
+            staging_policy: StagingPolicy::default(),
+            free_space: Arc::new(SystemFreeSpace),
+            _process_lock: process_lock,
         })
     }
 
@@ -163,7 +198,31 @@ impl Index {
             staging_dir: self.staging_dir.clone(),
             database_path: self.database_path.clone(),
             _scratch: self._scratch.clone(),
+            staging_policy: self.staging_policy,
+            free_space: Arc::clone(&self.free_space),
+            _process_lock: self._process_lock.clone(),
         })
+    }
+
+    /// The staging rules scans of this index follow.
+    pub fn staging_policy(&self) -> StagingPolicy {
+        self.staging_policy
+    }
+
+    /// Changes the staging rules (cap, free-space preflight). Set them before creating sessions:
+    /// a session copies the policy it finds.
+    pub fn set_staging_policy(&mut self, policy: StagingPolicy) {
+        self.staging_policy = policy;
+    }
+
+    pub(crate) fn free_space(&self) -> &Arc<dyn FreeSpace> {
+        &self.free_space
+    }
+
+    /// Replaces the source of the staging disk's free space (tests).
+    #[cfg(test)]
+    pub(crate) fn set_free_space(&mut self, free_space: Arc<dyn FreeSpace>) {
+        self.free_space = free_space;
     }
 
     /// Threads left behind by earlier scans that are still blocked in OS calls (stuck workers and
@@ -1004,5 +1063,201 @@ mod tests {
         drop(index);
         drop(session);
         assert!(temp.0.join("index.db").exists());
+    }
+
+    // ---- the process lock and the startup recovery (A3.5b, A3.5c) ----
+
+    fn file_index(temp: &TempDir) -> Result<Index> {
+        Index::open_with_staging_dir(temp.0.join("index.db"), temp.0.join("staging"))
+    }
+
+    #[test]
+    fn a_second_index_over_the_same_database_is_refused_until_the_first_is_gone() {
+        let temp = TempDir::new("lock-index");
+        let first = file_index(&temp).unwrap();
+
+        let error = file_index(&temp).unwrap_err();
+        assert!(
+            matches!(&error, Error::AlreadyRunning { lock_path } if lock_path.ends_with("index.db.lock")),
+            "{error:?}"
+        );
+        // Another database is none of its business.
+        Index::open(temp.0.join("other.db")).unwrap();
+
+        drop(first);
+        file_index(&temp).unwrap();
+    }
+
+    #[test]
+    fn sessions_keep_the_lock_after_their_index_is_gone() {
+        let temp = TempDir::new("lock-session");
+        let index = file_index(&temp).unwrap();
+        let session = index.session().unwrap();
+        drop(index);
+        assert!(matches!(
+            file_index(&temp),
+            Err(Error::AlreadyRunning { .. })
+        ));
+        drop(session);
+        file_index(&temp).unwrap();
+    }
+
+    #[test]
+    fn throw_away_indexes_take_no_lock() {
+        let first = Index::open_in_memory().unwrap();
+        let second = Index::open_in_memory().unwrap();
+        drop((first, second));
+    }
+
+    #[test]
+    fn a_refused_second_instance_does_not_migrate_or_recover_anything() {
+        // Not migrated yet: an older database held by someone else stays at its version.
+        let temp = TempDir::new("lock-before-migration");
+        let database = temp.0.join("index.db");
+        {
+            let mut connection = Connection::open(&database).unwrap();
+            migrations::migrate_with(&mut connection, &migrations::MIGRATIONS[..4]).unwrap();
+        }
+        let held = ProcessLock::acquire(&database).unwrap();
+        assert!(matches!(
+            Index::open(&database),
+            Err(Error::AlreadyRunning { .. })
+        ));
+        let connection = Connection::open(&database).unwrap();
+        assert_eq!(migrations::current_version(&connection).unwrap(), 4);
+        drop((connection, held));
+
+        // A running scan and a stage of a live instance survive a second instance's attempt.
+        let temp = TempDir::new("lock-before-recovery");
+        let live = file_index(&temp).unwrap();
+        live.test_batch(
+            "INSERT INTO volumes (id, confidence, first_seen_at, last_seen_at) VALUES (1, 'weak', 0, 0);
+             INSERT INTO roots (id, volume_id, relative_path, added_at) VALUES (1, 1, '', 0);
+             INSERT INTO scans (id, root_id, started_at) VALUES (1, 1, 5);",
+        )
+        .unwrap();
+        std::fs::create_dir_all(temp.0.join("staging")).unwrap();
+        let stage = temp.0.join("staging").join("scan-1-2-3.sqlite");
+        std::fs::write(&stage, b"x").unwrap();
+
+        assert!(matches!(
+            file_index(&temp),
+            Err(Error::AlreadyRunning { .. })
+        ));
+
+        let status: String = live
+            .connection()
+            .query_row("SELECT status FROM scans WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, "running");
+        assert!(stage.exists());
+    }
+
+    #[test]
+    fn starting_deletes_only_stage_files_of_ours() {
+        let temp = TempDir::new("recovery-files");
+        let staging = temp.0.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let ours = [
+            "scan-1-123-456.sqlite",
+            "scan-1-123-456.sqlite-journal",
+            "scan-1-123-456.sqlite-wal",
+            "scan-1-123-456.sqlite-shm",
+        ];
+        let foreign = [
+            "notes.txt",
+            "scan-x-1-2.sqlite",
+            "scan-1-2.sqlite",
+            "scan-1-2-3-4.sqlite",
+            "scan-1-2-3.sqlite.bak",
+            "Scan-1-2-3.sqlite",
+            "scan--2-3.sqlite",
+        ];
+        for name in ours.iter().chain(&foreign) {
+            std::fs::write(staging.join(name), b"x").unwrap();
+        }
+        // Even a directory with a stage's name is not ours to delete.
+        std::fs::create_dir_all(staging.join("scan-9-9-9.sqlite")).unwrap();
+        std::fs::write(staging.join("scan-9-9-9.sqlite").join("inner"), b"x").unwrap();
+
+        drop(file_index(&temp).unwrap());
+
+        for name in ours {
+            assert!(!staging.join(name).exists(), "{name} must be gone");
+        }
+        for name in foreign {
+            assert!(staging.join(name).exists(), "{name} must stay");
+        }
+        assert!(staging.join("scan-9-9-9.sqlite").join("inner").exists());
+    }
+
+    #[test]
+    fn starting_fails_the_running_scans_of_every_volume_and_nothing_else() {
+        let temp = TempDir::new("recovery-scans");
+        let first = file_index(&temp).unwrap();
+        first
+            .test_batch(
+                "INSERT INTO volumes (id, confidence, first_seen_at, last_seen_at) VALUES (1, 'weak', 0, 0), (2, 'weak', 0, 0);
+                 INSERT INTO roots (id, volume_id, relative_path, added_at) VALUES (1, 1, '', 0), (2, 2, '', 0);
+                 INSERT INTO scans (id, root_id, started_at) VALUES (1, 1, 5), (2, 2, 6);
+                 INSERT INTO scans (id, root_id, started_at, finished_at, status) VALUES (3, 1, 1, 2, 'completed'), (4, 2, 1, 2, 'cancelled');
+                 INSERT INTO scans (id, root_id, started_at, finished_at, status, interrupt_reason) VALUES (5, 1, 1, 2, 'interrupted', 'device_lost');",
+            )
+            .unwrap();
+        drop(first);
+
+        let second = file_index(&temp).unwrap();
+
+        let rows: Vec<(i64, String, bool)> = second
+            .connection()
+            .prepare("SELECT id, status, finished_at IS NOT NULL FROM scans ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let expected: Vec<(i64, String, bool)> = [
+            (1, "failed"),
+            (2, "failed"),
+            (3, "completed"),
+            (4, "cancelled"),
+            (5, "interrupted"),
+        ]
+        .iter()
+        .map(|(id, status)| (*id, (*status).to_string(), true))
+        .collect();
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn sessions_recover_nothing() {
+        let temp = TempDir::new("recovery-session");
+        let index = file_index(&temp).unwrap();
+        index
+            .test_batch(
+                "INSERT INTO volumes (id, confidence, first_seen_at, last_seen_at) VALUES (1, 'weak', 0, 0);
+                 INSERT INTO roots (id, volume_id, relative_path, added_at) VALUES (1, 1, '', 0);
+                 INSERT INTO scans (id, root_id, started_at) VALUES (1, 1, 5);",
+            )
+            .unwrap();
+        std::fs::create_dir_all(temp.0.join("staging")).unwrap();
+        let stage = temp.0.join("staging").join("scan-1-2-3.sqlite");
+        std::fs::write(&stage, b"x").unwrap();
+
+        let session = index.session().unwrap();
+
+        let status: String = session
+            .connection()
+            .query_row("SELECT status FROM scans WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            status, "running",
+            "a live scan of this instance is not stale"
+        );
+        assert!(stage.exists());
     }
 }

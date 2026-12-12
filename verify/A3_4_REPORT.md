@@ -44,16 +44,10 @@ Implemented as approved in `verify/A3_4_PLAN.md` (D1-D7 approved with conditions
   permit never released (11).
 - Raw output: `verify/a3_4_linux.txt`.
 
-## Windows
-Not verified. Run `cargo test -p elora-core --locked` (expected **293** = 296 - 3 `#[cfg(unix)]` tests), `cargo fmt --check`,
-`cargo clippy --workspace --all-targets --locked`.
-Points specific to Windows: the scratch directory removal when sessions and the index are dropped in any order; FakeFs-based
-tests do not touch real devices.
-
-```
-Windows tests:  (pending)
-Windows clippy: (pending)
-```
+## Windows (reported by the user)
+`cargo test -p elora-core --locked`: **293 passed; 0 failed; 0 ignored** (finished in 13.99 s), equal to the expected
+296 - 3 (`#[cfg(unix)]` tests). `cargo fmt --check` and Clippy output were not supplied and are not recorded here.
+A3.4 is CLOSED.
 
 ## Open items (not part of A3.4)
 - A3.5: staging free-space preflight and cap (`StagingFull`), startup sweep of stages and `running` rows (the global sweep now

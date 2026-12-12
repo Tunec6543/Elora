@@ -1,6 +1,7 @@
 /target
 /reference
 /assets
+ROADMAP.txt
 *.db
 *.db-wal
 *.db-shm

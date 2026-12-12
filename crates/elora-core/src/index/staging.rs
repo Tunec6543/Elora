@@ -72,6 +72,46 @@ pub struct StageStore {
     completed: bool,
 }
 
+/// The file name of a stage: `scan-<scan id>-<process id>-<nanoseconds>.sqlite`.
+fn stage_file_name(scan_id: i64, process_id: u32, stamp: u128) -> String {
+    format!("scan-{scan_id}-{process_id}-{stamp}.sqlite")
+}
+
+/// Whether `name` is the name of one of our stage files or of a file SQLite keeps next to one
+/// (`-journal`, `-wal`, `-shm`). Strict on purpose: it is what decides which files the startup
+/// recovery may delete from a staging directory that an application may share with other things.
+pub(crate) fn is_stage_file_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("scan-") else {
+        return false;
+    };
+    let stem = ["", "-journal", "-wal", "-shm"]
+        .iter()
+        .find_map(|suffix| rest.strip_suffix(&format!(".sqlite{suffix}")));
+    let Some(stem) = stem else {
+        return false;
+    };
+    let mut fields = stem.split('-');
+    let mut numeric = || {
+        fields.next().is_some_and(|field| {
+            !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    };
+    // scan id, process id, nanoseconds, and nothing more.
+    numeric() && numeric() && numeric() && fields.next().is_none()
+}
+
+/// Whether `error` says that the stage cannot grow: its size limit (`max_page_count`) was reached
+/// or the disk is full.
+pub(crate) fn is_stage_full(error: &Error) -> bool {
+    match error {
+        Error::Database(rusqlite::Error::SqliteFailure(failure, _)) => {
+            failure.code == rusqlite::ErrorCode::DiskFull
+        }
+        Error::Io { source, .. } => source.kind() == std::io::ErrorKind::StorageFull,
+        _ => false,
+    }
+}
+
 /// Owns a stage for the duration of one scan and removes its files when the scan is over.
 ///
 /// The stage is deleted when the guard is dropped, whatever the way out (error, cancellation,
@@ -171,11 +211,7 @@ impl StageStore {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let file_name = format!(
-            "scan-{}-{}-{stamp}.sqlite",
-            metadata.scan_id,
-            std::process::id()
-        );
+        let file_name = stage_file_name(metadata.scan_id, std::process::id(), stamp);
         let path = staging_dir.join(file_name);
         OpenOptions::new()
             .write(true)
@@ -245,6 +281,26 @@ impl StageStore {
             metadata,
             completed: false,
         })
+    }
+
+    /// Limits the stage to `cap_bytes` (rounded down to whole pages, never below what it already
+    /// uses). Growing past it fails with SQLite's "database or disk is full", which
+    /// [`is_stage_full`] recognizes.
+    pub(crate) fn limit_size(&self, cap_bytes: u64) -> Result<()> {
+        let page_size: i64 = self
+            .connection
+            .query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        let used_pages: i64 = self
+            .connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let cap_pages = i64::try_from(cap_bytes / u64::try_from(page_size.max(1)).unwrap_or(1))
+            .unwrap_or(i64::MAX)
+            .max(used_pages);
+        self.connection
+            .query_row(&format!("PRAGMA max_page_count = {cap_pages}"), [], |row| {
+                row.get::<_, i64>(0)
+            })?;
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -845,5 +901,103 @@ mod tests {
             fault_suspects: 0,
             children: Vec::new(),
         }
+    }
+
+    #[test]
+    fn only_our_own_file_names_are_recognized() {
+        for name in [
+            "scan-1-2-3.sqlite",
+            "scan-10-4242-1700000000000000000.sqlite",
+            "scan-1-2-3.sqlite-journal",
+            "scan-1-2-3.sqlite-wal",
+            "scan-1-2-3.sqlite-shm",
+        ] {
+            assert!(is_stage_file_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "scan-",
+            "scan-1-2-3",
+            "scan-1-2-3.sqlite.bak",
+            "scan-1-2.sqlite",
+            "scan-1-2-3-4.sqlite",
+            "scan--2-3.sqlite",
+            "scan-a-2-3.sqlite",
+            "scan-1-2-3.SQLITE",
+            "Scan-1-2-3.sqlite",
+            "xscan-1-2-3.sqlite",
+            "scan-1-2-3.sqlite-journal2",
+            "index.db",
+        ] {
+            assert!(!is_stage_file_name(name), "{name:?}");
+        }
+        // What the store really creates is recognized.
+        let temp = TempDir::new();
+        let store = StageStore::create(&temp.0, metadata()).unwrap();
+        let name = store
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(is_stage_file_name(&name), "{name}");
+    }
+
+    #[test]
+    fn a_full_stage_is_recognized_by_its_error() {
+        let disk_full = Error::Database(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            None,
+        ));
+        assert!(is_stage_full(&disk_full));
+        let storage_full = Error::io("x", std::io::Error::from(std::io::ErrorKind::StorageFull));
+        assert!(is_stage_full(&storage_full));
+        assert!(!is_stage_full(&Error::Cancelled));
+        assert!(!is_stage_full(&Error::io(
+            "x",
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        )));
+        let busy = Error::Database(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ));
+        assert!(!is_stage_full(&busy));
+    }
+
+    #[test]
+    fn the_size_limit_stops_a_stage_that_grows_past_it_and_not_before() {
+        let temp = TempDir::new();
+        let mut store = StageStore::create(&temp.0, metadata()).unwrap();
+        store.limit_size(64 * 1024).unwrap();
+        let mut failure = None;
+        for token in 0..2000_u64 {
+            let children = (0..20)
+                .map(|n| StagedChild {
+                    name: format!("file_{token:05}_{n:02}.dat"),
+                    kind: StagedChildKind::File {
+                        size: Some(n),
+                        modified: Some(0),
+                    },
+                })
+                .collect();
+            let directory = StagedDirectory {
+                token,
+                relative_path: format!("d{token}"),
+                read_error: None,
+                entry_errors: 0,
+                fault_lost: false,
+                fault_suspects: 0,
+                children,
+            };
+            if let Err(error) = store.append_directory(&directory) {
+                failure = Some((token, error));
+                break;
+            }
+        }
+        let (token, error) = failure.expect("2000 directories do not fit in 64 KiB");
+        assert!(is_stage_full(&error), "{error:?}");
+        assert!(token > 0, "the first directories fit");
+        let size = std::fs::metadata(store.path()).unwrap().len();
+        assert!(size <= 64 * 1024, "the file stays within the limit: {size}");
     }
 }

@@ -153,10 +153,10 @@ impl Index {
             let metadata = match self.fs().symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(error) => {
-                    if let Some(watch) = watch.as_deref_mut() {
-                        if watch.observe(classify_io(&error), 1)? {
-                            return Ok(Sampled::DeviceLost);
-                        }
+                    if let Some(watch) = watch.as_deref_mut()
+                        && watch.observe(classify_io(&error), 1)?
+                    {
+                        return Ok(Sampled::DeviceLost);
                     }
                     continue;
                 }
