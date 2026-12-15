@@ -5,17 +5,18 @@
 //! observes instead of a matter of timing.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::fake::{DeviceId, FakeFs, HangGuard, Op, Rule};
 use crate::Error;
 use crate::coordinator::{ScanCoordinator, ScanJob};
-use crate::index::Index;
+use crate::index::{Index, StageStore};
 use crate::jobs::JobKind;
 use crate::lease_guard::{LeaseVerdict, ScanGuard, UncheckedLease};
 use crate::progress::NoProgress;
-use crate::scan::{ScanOptions, ScanSummary};
+use crate::scan::{ScanOptions, ScanProgress, ScanSummary};
 use crate::testutil::{TempDir, test_lease};
 use crate::volume::registry::VolumeLease;
 
@@ -112,7 +113,14 @@ impl World {
     }
 
     fn staged_files(&self) -> usize {
-        std::fs::read_dir(self.dir.path("staging")).map_or(0, |entries| entries.flatten().count())
+        // SQLite keeps a `-journal` next to a stage while it is being written, and the scan's main
+        // thread writes while a test looks; only the stages themselves are counted.
+        std::fs::read_dir(self.dir.path("staging")).map_or(0, |entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".sqlite"))
+                .count()
+        })
     }
 
     /// Holds the directory read of `directory` (under `mount`) until the guard is released.
@@ -428,4 +436,174 @@ fn the_index_of_a_coordinator_stays_readable_while_scans_run() {
 
     hang.release();
     job.join().unwrap();
+}
+
+// ---- the applies of two volumes run one after the other, in queue order (A4b-2) ----
+
+/// Holds a scan inside its apply: the first progress report blocks until the gate is opened.
+struct Gate {
+    state: Mutex<(bool, bool)>, // (a report has entered, the gate is open)
+    changed: Condvar,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((false, false)),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.0 = true;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn wait_entered(&self, timeout: Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| !state.0)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.0
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Opens a gate when dropped, so that a failing test does not leave a scan stuck behind it (the
+/// jobs are joined when they are dropped).
+struct OpenOnDrop(Arc<Gate>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+/// Says when its scan has finished walking: the next thing that scan does is hand its stage to
+/// the writer.
+struct WalkDone(mpsc::Sender<()>);
+
+impl ScanGuard for WalkDone {
+    fn check(&self, _: &VolumeLease) -> LeaseVerdict {
+        let _ = self.0.send(());
+        LeaseVerdict::Current
+    }
+}
+
+#[test]
+fn the_applies_of_two_staged_volumes_run_one_after_the_other_in_queue_order() {
+    let mut world = World::new();
+    let (a, b) = (world.a.clone(), world.b.clone());
+    // The order in which the applies commit, written inside each apply's own transaction.
+    world
+        .coordinator
+        .index()
+        .test_batch(
+            "CREATE TABLE apply_log (seq INTEGER PRIMARY KEY, volume_id INTEGER NOT NULL);
+             CREATE TRIGGER log_applied AFTER UPDATE OF status ON scans WHEN NEW.status = 'completed'
+             BEGIN
+                 INSERT INTO apply_log (volume_id) SELECT volume_id FROM roots WHERE id = NEW.root_id;
+             END;",
+        )
+        .unwrap();
+    let applied = |world: &World| -> Vec<i64> {
+        world
+            .coordinator
+            .index()
+            .connection()
+            .prepare("SELECT volume_id FROM apply_log ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    };
+
+    // Volume B starts first (its scan row and its walk begin), and its walk is held up. Starting a
+    // scan is itself a write, so it has to happen before the writer is occupied.
+    let hang_b = world.hang_read(&world.mount_b.clone(), "e1");
+    let (walked, walk_done) = mpsc::channel();
+    let job_b = world.spawn(&b, one_worker(), WalkDone(walked)).unwrap();
+    blocked(&hang_b);
+
+    // Volume A walks, stages and starts applying; its apply is held open inside its transaction.
+    let gate = Gate::new();
+    let sink_gate = Arc::clone(&gate);
+    let options = ScanOptions {
+        threads: 1,
+        progress_interval: 1,
+        ..ScanOptions::default()
+    };
+    let job_a = world
+        .coordinator
+        .spawn(
+            a.clone(),
+            "",
+            options,
+            Arc::new(move |_: ScanProgress| sink_gate.pass()),
+            UncheckedLease,
+        )
+        .unwrap();
+    let _opener = OpenOnDrop(Arc::clone(&gate));
+    assert!(
+        gate.wait_entered(Duration::from_secs(10)),
+        "A never reached its apply"
+    );
+
+    // B resumes, finishes walking and stages, and then has to wait for the writer.
+    hang_b.release();
+    walk_done
+        .recv_timeout(Duration::from_secs(10))
+        .expect("B never finished walking");
+    let both_staged = |world: &World| -> bool {
+        let completed = std::fs::read_dir(world.dir.path("staging"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| StageStore::read_completed(entry.path()).is_ok())
+                    .count()
+            })
+            .unwrap_or(0);
+        completed == 2
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !both_staged(&world) {
+        assert!(Instant::now() < deadline, "B's stage never became complete");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(100)); // B's apply is now waiting in the queue
+
+    // Both stages exist, one apply is open and the other waits: readers see neither.
+    assert!(
+        !job_b.is_finished(),
+        "B cannot apply while A holds the writer"
+    );
+    assert_eq!(applied(&world), Vec::<i64>::new(), "no apply has committed");
+    assert_eq!((world.files_of(&a), world.files_of(&b)), (0, 0));
+    assert_eq!(world.last_scan_of(&a).0, "running");
+    assert_eq!(world.last_scan_of(&b).0, "running");
+    assert_eq!((world.generation_of(&a), world.generation_of(&b)), (0, 0));
+
+    gate.open();
+    assert_eq!(job_a.join().unwrap().files, 8);
+    assert_eq!(job_b.join().unwrap().files, 3);
+
+    // B started first but A reached the writer first, so A committed first: the order of the
+    // commits is the order of the applies in the queue; each commit was atomic and complete.
+    assert_eq!(applied(&world), vec![a.volume_id.0, b.volume_id.0]);
+    assert_eq!((world.files_of(&a), world.files_of(&b)), (8, 3));
+    assert_eq!((world.generation_of(&a), world.generation_of(&b)), (1, 1));
+    assert_eq!(world.staged_files(), 0);
 }

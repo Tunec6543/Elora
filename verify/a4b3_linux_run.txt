@@ -1,0 +1,172 @@
+staging tmpfs:
+Filesystem      Size  Used Avail Use% Mounted on
+tmpfs           4.0M     0  4.0M   0% /tmp/elora-a4b3/staging
+=== enospc ===
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.03s
+     Running tests/privileged.rs (target/debug/deps/privileged-0527ebdbdced8d6a)
+
+running 1 test
+test a_really_full_staging_filesystem_ends_the_scan_as_staging_full_and_keeps_the_index ... A4B3-RESULT enospc fill: written_bytes=4194304 kind=StorageFull os_error=Some(28) message="No space left on device (os error 28)" free_before=4194304 free_when_full=0
+A4B3-RESULT enospc leave: free_bytes=196608
+A4B3-RESULT enospc outcome=StagingFull limit=Cap { limit_bytes: 4294967296 } raw_error_of_scan=Err(StagingFull { volume_id: 1, limit: Cap { limit_bytes: 4294967296 } }) volume_bytes_filled=4194304 free_after_failed_scan=196608
+A4B3-RESULT enospc sqlite_on_full_volume: SqliteFailure(Error { code: DiskFull, extended_code: 13 }, Some("database or disk is full"))
+A4B3-RESULT enospc freed: free_bytes=4194304
+A4B3-RESULT enospc recovery=scan completed after the disk was freed
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.14s
+
+RESULT enospc: passed
+kernel: Linux 6.18.44-fc-v1607
+device: /dev/loop0 mounted at /tmp/elora-a4b3/device
+Filesystem     Type  Size  Used Avail Use% Mounted on
+/dev/loop0     ext4   56M   24K   52M   1% /tmp/elora-a4b3/device
+=== detach-umount-lazy-mount ===
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.03s
+     Running tests/privileged.rs (target/debug/deps/privileged-0527ebdbdced8d6a)
+
+running 1 test
+test detaching_the_source_device_mid_scan_never_damages_the_previous_index ... A4B3-RESULT detach mode=umount-lazy guard=mount command_ok=true detail=exit status: 0 | stdout 0 bytes:  | stderr 0 bytes: 
+A4B3-RESULT detach mode=umount-lazy guard=mount outcome=Error(LeaseStale { volume_id: 1 }) elapsed_ms=177 reads=401 last_scan_status=interrupted reason=Some("lease_stale") volume_online=1 entries=1601 generation=1
+A4B3-RESULT detach mode=umount-lazy guard=mount mount_present_after_scan=false
+A4B3-RESULT detach mode=umount-lazy guard=mount probe metadata(mount)=Ok
+A4B3-RESULT detach mode=umount-lazy guard=mount probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree)=Err(kind=NotFound os_error=Some(2) class=NotFound message="No such file or directory (os error 2)")
+A4B3-RESULT detach mode=umount-lazy guard=mount probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree/d000)=Err(kind=NotFound os_error=Some(2) class=NotFound message="No such file or directory (os error 2)")
+A4B3-RESULT detach mode=umount-lazy guard=mount probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree/d399)=Err(kind=NotFound os_error=Some(2) class=NotFound message="No such file or directory (os error 2)")
+A4B3-RESULT detach mode=umount-lazy guard=mount refresh_while_detached: online_before=1 online_after=0 events=[Removed { volume_id: VolumeId(1), mount_point: "/tmp/elora-a4b3/device" }]
+A4B3-RESULT detach mode=umount-lazy guard=mount refresh_after_reattach: online_after=1 events=[Arrived { volume_id: VolumeId(1), mount_point: "/tmp/elora-a4b3/device", is_new: false, confidence: Strong, ambiguous_with: [] }]
+A4B3-RESULT detach mode=umount-lazy guard=mount transition=offline->online (same volume 1)
+A4B3-RESULT detach mode=umount-lazy guard=mount reattach=a later scan completed files=1200
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.66s
+
+RESULT detach-umount-lazy-mount: passed
+kernel: Linux 6.18.44-fc-v1607
+device: /dev/loop0 mounted at /tmp/elora-a4b3/device
+Filesystem     Type  Size  Used Avail Use% Mounted on
+/dev/loop0     ext4   56M   24K   52M   1% /tmp/elora-a4b3/device
+=== detach-umount-lazy-unchecked ===
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.05s
+     Running tests/privileged.rs (target/debug/deps/privileged-0527ebdbdced8d6a)
+
+running 1 test
+test detaching_the_source_device_mid_scan_never_damages_the_previous_index ... A4B3-RESULT detach mode=umount-lazy guard=unchecked command_ok=true detail=exit status: 0 | stdout 0 bytes:  | stderr 0 bytes: 
+A4B3-RESULT detach mode=umount-lazy guard=unchecked skipped_example path=/tmp/elora-a4b3/device/elora-a4b3-tree/d255 reason="No such file or directory (os error 2)"
+A4B3-RESULT detach mode=umount-lazy guard=unchecked skipped_example path=/tmp/elora-a4b3/device/elora-a4b3-tree/d065 reason="No such file or directory (os error 2)"
+A4B3-RESULT detach mode=umount-lazy guard=unchecked skipped_example path=/tmp/elora-a4b3/device/elora-a4b3-tree/d161 reason="No such file or directory (os error 2)"
+A4B3-RESULT detach mode=umount-lazy guard=unchecked outcome=Completed files=1200 skipped_dirs=302 changes=ChangeCounts { added: 0, removed: 0, modified: 0 } skipped_reasons(first 50)={"os_error 2": 50} elapsed_ms=219 reads=401 last_scan_status=completed reason=None volume_online=1 entries=1601 generation=2
+A4B3-RESULT detach mode=umount-lazy guard=unchecked mount_present_after_scan=false
+A4B3-RESULT detach mode=umount-lazy guard=unchecked probe metadata(mount)=Ok
+A4B3-RESULT detach mode=umount-lazy guard=unchecked probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree)=Err(kind=NotFound os_error=Some(2) class=NotFound message="No such file or directory (os error 2)")
+A4B3-RESULT detach mode=umount-lazy guard=unchecked probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree/d000)=Err(kind=NotFound os_error=Some(2) class=NotFound message="No such file or directory (os error 2)")
+A4B3-RESULT detach mode=umount-lazy guard=unchecked probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree/d399)=Err(kind=NotFound os_error=Some(2) class=NotFound message="No such file or directory (os error 2)")
+A4B3-RESULT detach mode=umount-lazy guard=unchecked refresh_while_detached: online_before=1 online_after=0 events=[Removed { volume_id: VolumeId(1), mount_point: "/tmp/elora-a4b3/device" }]
+A4B3-RESULT detach mode=umount-lazy guard=unchecked refresh_after_reattach: online_after=1 events=[Arrived { volume_id: VolumeId(1), mount_point: "/tmp/elora-a4b3/device", is_new: false, confidence: Strong, ambiguous_with: [] }]
+A4B3-RESULT detach mode=umount-lazy guard=unchecked transition=offline->online (same volume 1)
+A4B3-RESULT detach mode=umount-lazy guard=unchecked reattach=a later scan completed files=1200
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.79s
+
+RESULT detach-umount-lazy-unchecked: passed
+kernel: Linux 6.18.44-fc-v1607
+device: /dev/loop0 mounted at /tmp/elora-a4b3/device
+Filesystem     Type  Size  Used Avail Use% Mounted on
+/dev/loop0     ext4   56M   24K   52M   1% /tmp/elora-a4b3/device
+=== detach-umount-force-mount ===
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.05s
+     Running tests/privileged.rs (target/debug/deps/privileged-0527ebdbdced8d6a)
+
+running 1 test
+test detaching_the_source_device_mid_scan_never_damages_the_previous_index ... A4B3-RESULT detach mode=umount-force guard=mount command_ok=true detail=exit status: 0 | stdout 0 bytes:  | stderr 0 bytes: 
+A4B3-RESULT detach mode=umount-force guard=mount outcome=Error(LeaseStale { volume_id: 1 }) elapsed_ms=204 reads=401 last_scan_status=interrupted reason=Some("lease_stale") volume_online=1 entries=1601 generation=1
+A4B3-RESULT detach mode=umount-force guard=mount mount_present_after_scan=false
+A4B3-RESULT detach mode=umount-force guard=mount probe metadata(mount)=Ok
+A4B3-RESULT detach mode=umount-force guard=mount probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree)=Err(kind=NotFound os_error=Some(2) class=NotFound message="No such file or directory (os error 2)")
+A4B3-RESULT detach mode=umount-force guard=mount probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree/d000)=Err(kind=NotFound os_error=Some(2) class=NotFound message="No such file or directory (os error 2)")
+A4B3-RESULT detach mode=umount-force guard=mount probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree/d399)=Err(kind=NotFound os_error=Some(2) class=NotFound message="No such file or directory (os error 2)")
+A4B3-RESULT detach mode=umount-force guard=mount refresh_while_detached: online_before=1 online_after=0 events=[Removed { volume_id: VolumeId(1), mount_point: "/tmp/elora-a4b3/device" }]
+A4B3-RESULT detach mode=umount-force guard=mount refresh_after_reattach: online_after=1 events=[Arrived { volume_id: VolumeId(1), mount_point: "/tmp/elora-a4b3/device", is_new: false, confidence: Strong, ambiguous_with: [] }]
+A4B3-RESULT detach mode=umount-force guard=mount transition=offline->online (same volume 1)
+A4B3-RESULT detach mode=umount-force guard=mount reattach=a later scan completed files=1200
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.84s
+
+RESULT detach-umount-force-mount: passed
+kernel: Linux 6.18.44-fc-v1607
+device: /dev/loop0 mounted at /tmp/elora-a4b3/device
+Filesystem     Type  Size  Used Avail Use% Mounted on
+/dev/loop0     ext4   56M   24K   52M   1% /tmp/elora-a4b3/device
+=== detach-umount-force-unchecked ===
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.05s
+     Running tests/privileged.rs (target/debug/deps/privileged-0527ebdbdced8d6a)
+
+running 1 test
+test detaching_the_source_device_mid_scan_never_damages_the_previous_index ... A4B3-RESULT detach mode=umount-force guard=unchecked command_ok=true detail=exit status: 0 | stdout 0 bytes:  | stderr 0 bytes: 
+A4B3-RESULT detach mode=umount-force guard=unchecked skipped_example path=/tmp/elora-a4b3/device/elora-a4b3-tree/d254 reason="No such file or directory (os error 2)"
+A4B3-RESULT detach mode=umount-force guard=unchecked skipped_example path=/tmp/elora-a4b3/device/elora-a4b3-tree/d266 reason="No such file or directory (os error 2)"
+A4B3-RESULT detach mode=umount-force guard=unchecked skipped_example path=/tmp/elora-a4b3/device/elora-a4b3-tree/d220 reason="No such file or directory (os error 2)"
+A4B3-RESULT detach mode=umount-force guard=unchecked outcome=Completed files=1200 skipped_dirs=302 changes=ChangeCounts { added: 0, removed: 0, modified: 0 } skipped_reasons(first 50)={"os_error 2": 50} elapsed_ms=231 reads=401 last_scan_status=completed reason=None volume_online=1 entries=1601 generation=2
+A4B3-RESULT detach mode=umount-force guard=unchecked mount_present_after_scan=false
+A4B3-RESULT detach mode=umount-force guard=unchecked probe metadata(mount)=Ok
+A4B3-RESULT detach mode=umount-force guard=unchecked probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree)=Err(kind=NotFound os_error=Some(2) class=NotFound message="No such file or directory (os error 2)")
+A4B3-RESULT detach mode=umount-force guard=unchecked probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree/d000)=Err(kind=NotFound os_error=Some(2) class=NotFound message="No such file or directory (os error 2)")
+A4B3-RESULT detach mode=umount-force guard=unchecked probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree/d399)=Err(kind=NotFound os_error=Some(2) class=NotFound message="No such file or directory (os error 2)")
+A4B3-RESULT detach mode=umount-force guard=unchecked refresh_while_detached: online_before=1 online_after=0 events=[Removed { volume_id: VolumeId(1), mount_point: "/tmp/elora-a4b3/device" }]
+A4B3-RESULT detach mode=umount-force guard=unchecked refresh_after_reattach: online_after=1 events=[Arrived { volume_id: VolumeId(1), mount_point: "/tmp/elora-a4b3/device", is_new: false, confidence: Strong, ambiguous_with: [] }]
+A4B3-RESULT detach mode=umount-force guard=unchecked transition=offline->online (same volume 1)
+A4B3-RESULT detach mode=umount-force guard=unchecked reattach=a later scan completed files=1200
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.79s
+
+RESULT detach-umount-force-unchecked: passed
+kernel: Linux 6.18.44-fc-v1607
+device: /dev/loop0 mounted at /tmp/elora-a4b3/device
+Filesystem     Type  Size  Used Avail Use% Mounted on
+/dev/loop0     ext4   56M   24K   52M   1% /tmp/elora-a4b3/device
+=== detach-truncate-mount ===
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.05s
+     Running tests/privileged.rs (target/debug/deps/privileged-0527ebdbdced8d6a)
+
+running 1 test
+test detaching_the_source_device_mid_scan_never_damages_the_previous_index ... A4B3-RESULT detach mode=truncate guard=mount command_ok=true detail=exit status: 0 | stdout 0 bytes:  | stderr 0 bytes: 
+A4B3-RESULT detach mode=truncate guard=mount outcome=Error(DeviceLost { volume_id: 1 }) elapsed_ms=124 reads=359 last_scan_status=interrupted reason=Some("device_lost") volume_online=0 entries=1601 generation=1
+A4B3-RESULT detach mode=truncate guard=mount mount_present_after_scan=true
+A4B3-RESULT detach mode=truncate guard=mount probe metadata(mount)=Ok
+A4B3-RESULT detach mode=truncate guard=mount probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree)=Err(kind=Uncategorized os_error=Some(5) class=Suspect message="Input/output error (os error 5)")
+A4B3-RESULT detach mode=truncate guard=mount probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree/d000)=Err(kind=Uncategorized os_error=Some(5) class=Suspect message="Input/output error (os error 5)")
+A4B3-RESULT detach mode=truncate guard=mount probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree/d399)=Err(kind=Uncategorized os_error=Some(5) class=Suspect message="Input/output error (os error 5)")
+A4B3-RESULT detach mode=truncate guard=mount refresh_while_detached: online_before=0 online_after=1 events=[Arrived { volume_id: VolumeId(1), mount_point: "/tmp/elora-a4b3/device", is_new: false, confidence: Strong, ambiguous_with: [] }]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.39s
+
+RESULT detach-truncate-mount: passed
+kernel: Linux 6.18.44-fc-v1607
+device: /dev/loop0 mounted at /tmp/elora-a4b3/device
+Filesystem     Type  Size  Used Avail Use% Mounted on
+/dev/loop0     ext4   56M   24K   52M   1% /tmp/elora-a4b3/device
+=== detach-truncate-unchecked ===
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.04s
+     Running tests/privileged.rs (target/debug/deps/privileged-0527ebdbdced8d6a)
+
+running 1 test
+test detaching_the_source_device_mid_scan_never_damages_the_previous_index ... A4B3-RESULT detach mode=truncate guard=unchecked command_ok=true detail=exit status: 0 | stdout 0 bytes:  | stderr 0 bytes: 
+A4B3-RESULT detach mode=truncate guard=unchecked outcome=Error(DeviceLost { volume_id: 1 }) elapsed_ms=120 reads=359 last_scan_status=interrupted reason=Some("device_lost") volume_online=0 entries=1601 generation=1
+A4B3-RESULT detach mode=truncate guard=unchecked mount_present_after_scan=true
+A4B3-RESULT detach mode=truncate guard=unchecked probe metadata(mount)=Ok
+A4B3-RESULT detach mode=truncate guard=unchecked probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree)=Err(kind=Uncategorized os_error=Some(5) class=Suspect message="Input/output error (os error 5)")
+A4B3-RESULT detach mode=truncate guard=unchecked probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree/d000)=Err(kind=Uncategorized os_error=Some(5) class=Suspect message="Input/output error (os error 5)")
+A4B3-RESULT detach mode=truncate guard=unchecked probe read_dir(/tmp/elora-a4b3/device/elora-a4b3-tree/d399)=Err(kind=Uncategorized os_error=Some(5) class=Suspect message="Input/output error (os error 5)")
+A4B3-RESULT detach mode=truncate guard=unchecked refresh_while_detached: online_before=0 online_after=1 events=[Arrived { volume_id: VolumeId(1), mount_point: "/tmp/elora-a4b3/device", is_new: false, confidence: Strong, ambiguous_with: [] }]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.36s
+
+RESULT detach-truncate-unchecked: passed
+
+---- A4B3-RESULT lines ----
+CLEANUP verified: no mounts, loop devices, image or directory left under /tmp/elora-a4b3

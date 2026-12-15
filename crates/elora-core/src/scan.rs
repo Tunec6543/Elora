@@ -2626,4 +2626,212 @@ mod tests {
         assert_eq!(subtree(&index, "projects"), (17, 3));
         assert_eq!((second.files, second.total_bytes), (5, 40));
     }
+
+    // Windows counterparts for the three Unix-only filesystem scenarios (A4b-3).
+    //
+    // A scenario that cannot run (no symlink privilege, no effective deny ACL) prints `SKIP`
+    // and passes, unless `ELORA_REQUIRE_PRIVILEGED=1` is set: then the skip is a failure, so a
+    // run that must prove these scenarios cannot pass while skipping them.
+
+    /// Reports a scenario that cannot run here. Panics when `ELORA_REQUIRE_PRIVILEGED=1`.
+    #[cfg(windows)]
+    fn skip_or_fail(reason: &str) {
+        assert!(
+            std::env::var("ELORA_REQUIRE_PRIVILEGED").as_deref() != Ok("1"),
+            "ELORA_REQUIRE_PRIVILEGED=1, but the scenario cannot run: {reason}"
+        );
+        eprintln!("SKIP: {reason}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_symbolic_links_are_neither_followed_nor_counted() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        let tree = sample_tree();
+        if let Err(error) = symlink_dir(tree.0.join("projects"), tree.0.join("link_to_dir")) {
+            skip_or_fail(&format!(
+                "directory symlink privilege is unavailable: {error}"
+            ));
+            return;
+        }
+        if let Err(error) = symlink_file(tree.0.join("photo.PNG"), tree.0.join("link_to_file")) {
+            skip_or_fail(&format!("file symlink privilege is unavailable: {error}"));
+            return;
+        }
+
+        let mut index = Index::open_in_memory().unwrap();
+        let summary = scan(&mut index, &tree.0).unwrap();
+        assert_eq!(summary.files, 5);
+        assert_eq!(summary.total_bytes, 40);
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM entries WHERE name LIKE 'link_to%'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'app.rs'"),
+            1
+        );
+    }
+
+    /// Junctions need no privilege (`mklink /J`), so this scenario always runs.
+    #[cfg(windows)]
+    #[test]
+    fn windows_junctions_are_neither_followed_nor_counted() {
+        use std::process::Command;
+
+        let tree = sample_tree();
+        let outside = TempTree::new("junction-target");
+        outside.write("far/big.bin", 1000);
+        let junction = |link: &str, target: &Path| {
+            Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(tree.0.join(link))
+                .arg(target)
+                .output()
+        };
+        // One junction leaves the tree, one points back into it (a loop would double-count).
+        for (link, target) in [
+            ("junction_outside", outside.0.clone()),
+            ("junction_inside", tree.0.join("projects")),
+        ] {
+            match junction(link, &target) {
+                Ok(output) if output.status.success() => {}
+                other => {
+                    skip_or_fail(&format!("mklink /J failed for {link}: {other:?}"));
+                    return;
+                }
+            }
+        }
+
+        let mut index = Index::open_in_memory().unwrap();
+        let summary = scan(&mut index, &tree.0).unwrap();
+        assert_eq!(summary.files, 5, "a junction must not add files");
+        assert_eq!(summary.total_bytes, 40, "a junction must not add bytes");
+        assert_eq!(
+            count(
+                &index,
+                "SELECT COUNT(*) FROM entries WHERE name LIKE 'junction_%' OR name = 'big.bin'"
+            ),
+            0
+        );
+        assert_eq!(
+            count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'app.rs'"),
+            1,
+            "the real directory is indexed exactly once"
+        );
+        // `TempTree` removes `tree` recursively on drop: take the junctions out first, so that
+        // nothing outside the tree can be touched through them.
+        for link in ["junction_outside", "junction_inside"] {
+            let _ = std::fs::remove_dir(tree.0.join(link));
+        }
+    }
+
+    #[cfg(windows)]
+    struct DeniedDirectory {
+        path: PathBuf,
+        identity: String,
+    }
+
+    #[cfg(windows)]
+    impl DeniedDirectory {
+        fn try_new(path: &Path) -> Option<Self> {
+            use std::process::Command;
+
+            let identity = match Command::new("whoami").output() {
+                Ok(output) if output.status.success() => {
+                    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+                }
+                other => {
+                    skip_or_fail(&format!("whoami could not identify the user: {other:?}"));
+                    return None;
+                }
+            };
+            // `output()`, not `status()`: icacls writes in the console's OEM code page, which would
+            // otherwise land in the test log as mojibake.
+            let denied = Command::new("icacls")
+                .arg(path)
+                .arg("/deny")
+                .arg(format!("{identity}:(OI)(CI)(RX)"))
+                .output();
+            if !matches!(&denied, Ok(output) if output.status.success()) {
+                let code = denied.as_ref().map_or_else(
+                    |error| error.to_string(),
+                    |output| output.status.to_string(),
+                );
+                skip_or_fail(&format!(
+                    "icacls could not apply a read/execute deny ACL ({code})"
+                ));
+                return None;
+            }
+            let guard = Self {
+                path: path.to_path_buf(),
+                identity,
+            };
+            if std::fs::read_dir(path).is_ok() {
+                // The deny ACE is removed when the guard drops, before the verdict.
+                drop(guard);
+                skip_or_fail("the current Windows token can still read the denied directory");
+                return None;
+            }
+            Some(guard)
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for DeniedDirectory {
+        fn drop(&mut self) {
+            use std::process::Command;
+            let _ = Command::new("icacls")
+                .arg(&self.path)
+                .arg("/remove:d")
+                .arg(&self.identity)
+                .output();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unreadable_directories_are_counted_and_reported_with_their_path() {
+        let tree = sample_tree();
+        let locked = tree.0.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("secret.txt"), b"x").unwrap();
+        let Some(_acl) = DeniedDirectory::try_new(&locked) else {
+            return;
+        };
+
+        let mut index = Index::open_in_memory().unwrap();
+        let summary = scan(&mut index, &tree.0).unwrap();
+        assert_eq!(summary.skipped_dirs, 1);
+        assert_eq!(summary.skipped_paths.len(), 1);
+        assert_eq!(summary.skipped_paths[0].0, locked);
+        assert_eq!(summary.files, 5);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unreadable_directories_keep_their_stored_rows_and_totals() {
+        let tree = sample_tree();
+        let mut index = Index::open_in_memory().unwrap();
+        scan(&mut index, &tree.0).unwrap();
+
+        let locked = tree.0.join("projects");
+        let Some(_acl) = DeniedDirectory::try_new(&locked) else {
+            return;
+        };
+        let second = scan(&mut index, &tree.0).unwrap();
+
+        assert_eq!(second.skipped_dirs, 1);
+        assert_eq!(second.changes, ChangeCounts::default());
+        assert_eq!(
+            count(&index, "SELECT COUNT(*) FROM entries WHERE name = 'app.rs'"),
+            1
+        );
+        assert_eq!(subtree(&index, "projects"), (17, 3));
+        assert_eq!((second.files, second.total_bytes), (5, 40));
+    }
 }

@@ -1,6 +1,7 @@
 ELORA ROADMAP
 =============
-Last updated: 2026-12-10
+Last updated: 2026-12-15
+STATUS: PHASE A (elora-core multi-volume) CLOSED 2026-12-15. Phase B not started; its first step needs explicit approval.
 Guide for subsequent sessions. Read together with CLAUDE.md and the latest verification reports.
 Update this file when a step is closed.
 
@@ -55,7 +56,8 @@ A2 Step 1  Error classification. CLOSED.
     Linux 158 tests, Windows 155. Report: A2_STEP1_REPORT.md.
     Key decisions: Linux EIO is Suspect; ESTALE and ENOTCONN are Suspect; Windows NOT_READY (21)
     and IO_DEVICE (1117) are Suspect; definitive Windows codes 15, 20, 433, 1112, 1167, 1617.
-    Open: code 121 (Windows SEM_TIMEOUT, Suspect) was my addition - confirm against the plan.
+    CONFIRMED 2026-12-15 (user decision D1): Windows DEV_NOT_EXIST (55) and SEM_TIMEOUT (121) are Suspect (a dying USB or
+    network drive needs a re-probe), never confirmed device loss. Checked in device_error.rs and its table test.
 
 A2 Step 2  Interrupted-scan data model. CLOSED.
     Migration 0003 (schema v3): scans.status gains 'interrupted', new column interrupt_reason
@@ -186,9 +188,8 @@ A3.4 Per-volume job lock and concurrent scans (A3.4a, A3.4b, A3.4c). CLOSED. Pla
      2, examples 5 + 8, all pre-existing; one needless borrow added by A3.3b was fixed).
      Windows: 293 passed, 0 failed (reported by the user, finished in 13.99 s).
 
-A3.5 Staging policy, process lock, startup recovery (A3.5a, A3.5b, A3.5c). IMPLEMENTED, awaiting
-     Windows verification and approval to close. Plan: verify/A3_5_PLAN.md. Report:
-     verify/A3_5_REPORT.md.
+A3.5 Staging policy, process lock, startup recovery (A3.5a, A3.5b, A3.5c). CLOSED.
+     Plan: verify/A3_5_PLAN.md. Report: verify/A3_5_REPORT.md.
      a) staging_policy.rs: preflight (free space >= max(256 MB, 2 x estimate), 64 B per entry, from
         the last completed scan of the root or used bytes / 64 KiB), 4 GiB cap enforced by SQLite
         (max_page_count), Error::StagingFull, interrupt reason 'staging_full' (migration 0006),
@@ -203,11 +204,23 @@ A3.5 Staging policy, process lock, startup recovery (A3.5a, A3.5b, A3.5c). IMPLE
      rust-version raised to 1.89; the Clippy findings this enabled (collapsible if, is_multiple_of) were
      fixed in 4 older lines, without any lint suppression.
      Linux: 328 passed, 0 failed (verified); rustfmt clean; Clippy at the pre-A3.5 baseline.
-     Windows: pending (expected 325 = 328 minus the 3 cfg(unix) tests).
+     Windows: 325 passed, 0 failed (reported by the user); rustfmt clean; Clippy lib 2, lib test 3,
+     examples 13 = the recorded Windows baseline (Linux set + the existing large_enum_variant in
+     fs/mod.rs): no new warnings (compared by count and by code analysis; the raw Windows output
+     was not supplied).
 
+A4b-1 and A4b-2. CLOSED (2026-12-13).
+     Plan: verify/A4b_PLAN.md. Report: verify/A4b_REPORT.md. No production code changed.
+     Linux: library 329 + crash_recovery 5 passed; fmt clean; Clippy at baseline.
+     Windows: library 326 + crash_recovery 5 passed; fmt clean; Clippy unchanged baseline
+     (lib 2, lib test 3, examples 13). Windows result reported by the user; raw output not in ZIP.
+     (Status at that date; A4b-3 was closed on 2026-12-15, see below.) Phase B was blocked until Phase A closed.
 
-4. PHASE A - MULTI-VOLUME (mandatory before elora-engine)
+4. PHASE A - MULTI-VOLUME (mandatory before elora-engine) - CLOSED 2026-12-15
 ---------------------------------------------------------
+Closure: all items below are closed; the real-hardware checklist rows are accepted as documented limitations (see A4b-4 and
+verify/PHASE_A_EXIT.md). Gates carried forward: before the first real multi-drive use run the 8 deferred hardware rows and have a
+real Windows VolumeProbe; the engine and app always pass a probe-based ScanGuard; Phase B step 1 is the read-only handle.
 Goal: the core handles several devices (system SSD, HDD, USB, external, SD) correctly.
 Exit criteria: multi-volume and disconnect test suite green; the engine gets only a read-only
 handle plus the volume model (volume_id, media class, online, read_only, freshness).
@@ -218,8 +231,8 @@ Decisions:
 - Phase A1-A4 must be finished before elora-engine starts.
 Order: A1, A4a, A2, A3, with A4b growing alongside.
 
-A2  Scan outcome semantics (needs A1 and A4a). CLOSED: Steps 1-5 complete. Closing A2 does not
-    complete Phase A: A3 and A4b are still open.
+A2  Scan outcome semantics (needs A1 and A4a). CLOSED: Steps 1-5 complete. Closing A2 did not
+    complete Phase A at the time (A3 and A4b were still open then; all closed by 2026-12-15).
     DeviceLost handling with re-probe and timeout; new scan status "interrupted" with a reason;
     StagingFull and IdentityChanged outcomes; lease re-validation before the stage is completed;
     abandonable workers for hung I/O; volume marked offline.
@@ -243,13 +256,13 @@ A3  Staged scan and writer actor (needs A1 and A2). Design accepted in six parts
        WAL connections. Applies a stage in one short BEGIN IMMEDIATE transaction, bumps
        volumes.index_generation, marks the scan completed, deletes the stage.
        A3.3a, A3.3b and A3.3c CLOSED (part 3 and the in-writer half of part 6 are done; migration
-       0005). A3.4 CLOSED. A3.5 IMPLEMENTED (all of A3 part 5). NEXT: A4b (remaining tests and Phase A
-       exit criteria) after approval.
+       0005). A3.4 and A3.5 CLOSED: A3 is complete. NEXT: A4b (remaining tests and Phase A exit
+       criteria); plan and current implementation status in verify/A4b_PLAN.md.
     4. Per-volume job lock: one job per volume, different volumes scan concurrently; scan and
        cleanup on one volume are mutually exclusive. CLOSED in A3.4 (see above).
     5. Staging directory with free-space preflight max(256 MB, 2x estimate), hard cap default
        4 GB (configurable), startup cleanup, process lock file (single instance), stale running
-       scans marked failed at startup. IMPLEMENTED in A3.5 (see above), awaiting Windows verification.
+       scans marked failed at startup. CLOSED in A3.5 (see above).
     6. VolumeLease epoch plus volumes.index_generation validation; A1 fingerprint and sample
        checks kept. CLOSED in A3.3c.
     Constraints:
@@ -264,23 +277,55 @@ A3  Staged scan and writer actor (needs A1 and A2). Design accepted in six parts
     - Index::scan stays as a synchronous wrapper for single-volume tests.
     Outcome: UI and engine never block on a scan; several volumes scan concurrently.
 
-A4b Remaining tests (can trail A2 and A3):
+A4b Remaining tests (last block of Phase A; A4b-1, A4b-2 and A4b-3 CLOSED)
     - Multi-volume: independent diffs for identical relative paths, overlap rejection,
       concurrent scans.
     - Identity-matching table tests; migration test from schema v1.
     - A3 tests: crash mid-apply, kill after complete stage, incomplete stage refused, tiny
-      filesystem for disk-full, epoch bump during scan, two volumes staged in parallel then
+      filesystem for disk-full (done in A4b-3), epoch bump during scan, two volumes staged in parallel then
       applied in order, reader sees old index until commit.
     - Privileged OS tests: Windows VHD attach/detach, Linux loop device unmount mid-scan.
     - Manual checklist with a real USB stick, SD card and external HDD.
+    - Windows equivalents for symlinks not followed, unreadable directory counted/reported,
+      and unreadable directory preserving stored rows.
 
-Known gap: no Windows tests for three Unix scenarios (symlinks not followed, unreadable
-directory counted and reported, unreadable directory keeps stored rows).
+A4b-1 / A4b-2  CLOSED (2026-12-13).
+    Linux: library 329 + crash_recovery 5 passed; fmt clean; Clippy at baseline.
+    Windows: library 326 + crash_recovery 5 passed; fmt clean; Clippy unchanged baseline
+    (lib 2, lib test 3, examples 13). Windows result reported by the user; raw log not in ZIP.
+    A4b_REPORT.md records the race fix and both platform results.
+
+A4b-3  CLOSED (2026-12-15). Report: verify/A4b3_REPORT.md. Raw logs: verify/a4b3_linux_run.txt, verify/a4b3_windows_run.txt.
+    Test-only changes; no production code, no new dependency (only the #[cfg(test)] module of scan.rs, the new
+    tests/privileged.rs and verify/ scripts and docs differ from the uploaded project).
+    Linux: library 329 + crash_recovery 5 passed; privileged 2 ignored, script 7/7 passed (disk-full errno 28, loop detach
+    umount -l / umount -f / truncate x guards mount / unchecked); Unix scan tests also run as non-root: passed; fmt clean;
+    Clippy lib 1, lib test 2, examples 13; cleanup verified.
+    Windows (user, 2026-12-15, NT 10.0.26300, rustc/cargo 1.99.1): library 330 + crash_recovery 5 passed, 0 failed; privileged 2
+    ignored; fmt passed; Clippy lib 2, lib test 3, examples 13 = baseline; 4 Windows-only tests passed with no skip; disk-full on a
+    31 MB NTFS VHD: ERROR_DISK_FULL (112), 22,151,168 bytes written, StagingFull, index unchanged, recovery after freeing; detach of
+    a 127 MB VHD mid-scan: guard mount -> LeaseStale, guard unchecked -> Completed with 302/401 directories skipped (os error 3),
+    registry.refresh Removed (online 1 -> 0) then Arrived is_new=false (0 -> 1), later scan 1200 files; CLEANUP verified.
+    Accepted limitations (documented, no code change): an unguarded scan that loses its device completes with many skipped
+    directories (rows preserved; the engine must pass a probe-based guard; no degraded signal in A4b); a Windows VHD detach is
+    reported as ERROR_PATH_NOT_FOUND (NotFound) and is detected only by the guard and registry.refresh; Linux EIO is Suspect.
+
+A4b-4  CLOSED (2026-12-15) by user decision. Checklist: verify/MANUAL_CHECKLIST.md.
+    Rows: 3 AUTOMATED (12 full staging disk, 13 second instance, 14 kill during apply; Linux and Windows tests), 4 VIRTUAL (4, 5, 8, 10:
+    Linux loop device and Windows VHD only, no physical pull), 8 DEFERRED (1, 2, 3, 6, 7, 9, 11, 15: real USB / SD / HDD, NOT tested,
+    accepted as documented limitations). 0 rows were tested on physical hardware.
+    Gate: run the deferred rows (and, recommended, the 4 virtual ones) on real devices before the first real multi-drive use.
+
+A4b-5  CLOSED (2026-12-15). Review: verify/PHASE_A_EXIT.md. All requirements met or accepted as documented limitations; Linux and
+    Windows records current (Linux 329 + 5, Windows 330 + 5, fmt and Clippy at baseline on both). B1 resolved by decision (A4b-4); D1
+    (121 = Suspect) confirmed; D2 (read-only handle) moved to Phase B step 1.
 
 
 5. LATER PHASES
 ---------------
-B  elora-engine (after A)
+B  elora-engine (after A; A is closed)
+   Step 1: a dedicated read-only handle for the engine (decision D2): only reads and the volume model (volume_id, media class,
+   online, read_only, freshness), no scan, no writes. Needs its own plan and explicit approval before any code.
    Model keyed by volume_id; features; statistics (outliers, per-volume growth and
    time-to-full forecast); rule pack; recommendations with evidence; scoring
    reclaimable x confidence x (1 - risk). Duplicate actions: delete / hard-link / leave
@@ -317,10 +362,6 @@ E  React + TypeScript + Tailwind UI
 
 7. NEXT ACTION
 --------------
-A2 is closed. A3.1 to A3.4 are closed. A3.5 (staging policy, process lock, startup recovery) is
-implemented and verified on Linux; it waits for Windows results and the user's approval to close.
-With A3.5 every part of the accepted A3 design is implemented. A4b (remaining tests and Phase A
-exit criteria: crash, kill and long-running checks) is the last open item of Phase A. Phase A is
-NOT complete until A3.5 and A4b are closed. Do not start elora-engine (phase B) before that.
-NEXT ACTION: run the Windows checks for A3.5, then approve closing A3.5 and planning A4b.
-Do not start A4b until the user explicitly approves it.
+Phase A is CLOSED (2026-12-15). Nothing is open in Phase A.
+NEXT ACTION (user): approve a plan for Phase B step 1 (the dedicated read-only handle). Do not start Phase B code before that approval.
+Carried-forward gates: see section 4 and verify/PHASE_A_EXIT.md section 5.

@@ -1,0 +1,8 @@
+     Running unittests src/lib.rs
+test result: ok. 329 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.24s
+     Running tests/crash_recovery.rs
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+     Running tests/privileged.rs
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+FMT_CLEAN
