@@ -1,0 +1,24 @@
+Mutation checks run on 2026-12-15 in throw-away copies of the workspace; each copy was removed afterwards.
+Toolchain: Windows NT 10.0.26300.0, cargo/rustc 1.99.1. Command: cargo test -p elora-engine --lib --locked
+
+1. Threshold mutation (rules.rs): large_file check `< rules.large_file_min_bytes` changed to `<=`
+   test rules::tests::large_file_rule_checks_threshold_limit_evidence_protection_and_score ... FAILED
+   exit=101; assertion `left == right` failed at rules.rs:519
+   KILLED
+
+2. Scoring mutation (rules.rs): score `* (1.0 - risk)` changed to `* risk`
+   test rules::tests::large_file_rule_checks_threshold_limit_evidence_protection_and_score ... FAILED
+   exit=101; assertion failed: (first.score - 123.75).abs() < 1e-9 at rules.rs:529
+   KILLED
+
+3. Keeper mutation (duplicates.rs): `current > previous` changed to `current < previous`
+   test duplicates::tests::keeper_prefers_newest_modified_then_smallest_path ... FAILED
+   exit=101; assertion `left == right` failed at duplicates.rs:393
+   KILLED
+
+4. Protection mutation (protect.rs): built-in prefix "windows" replaced with "notwindows"
+   test protect::tests::builtins_are_case_insensitive_and_cannot_be_disabled_by_additions ... FAILED
+   exit=101; assertion `left == right` failed: Windows at protect.rs:358
+   KILLED
+
+Scratch copies removed after each check; no mutation remains in the repository.

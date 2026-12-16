@@ -8,11 +8,16 @@
 //! The database location is chosen by the application layer (for Tauri, the
 //! app data directory). By default staging is placed in a sibling `staging`
 //! directory; applications can provide an explicit staging path.
+//!
+//! [`Index::reader`] returns an [`IndexReader`]: a read-only handle for the
+//! engine (Phase B, decision D2). It exposes the read queries and the volume
+//! model only, never a scan or a write.
 
 mod interrupt;
 mod migrations;
 mod process_lock;
 pub(crate) mod queries;
+mod reader;
 mod recovery;
 mod sample;
 mod staging;
@@ -32,7 +37,11 @@ use crate::{Error, Result};
 use process_lock::ProcessLock;
 
 pub use migrations::LATEST_VERSION;
-pub use queries::{Change, ChangeKind, LargeFile};
+pub use queries::{
+    CategoryTotal, Change, ChangeKind, DirectorySize, IndexedFile, LargeFile, RootTotals,
+    ScanRecord, SizeStatistics,
+};
+pub use reader::IndexReader;
 pub(crate) use sample::Sampled;
 pub use sample::{SAMPLE_SIZE, SampleCheck};
 pub use staging::{

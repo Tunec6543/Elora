@@ -1,0 +1,208 @@
+cargo.exe :     Checking elora-core v0.1.0 (C:\Users\kotla\Desktop\elora-x\crates\elora-core)
+строка:1 знак:14
++ ... clippyOut = & cargo clippy --workspace --all-targets --locked 2>&1 |  ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Checking el...tes\elora-core):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> crates\elora-core\src\duplicates.rs:236:27
+    |
+236 |         let quick_groups: Vec<((u64, [u8; 32]), Vec<usize>)> = groups_by_key
+    |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#type_complexit
+y
+    = note: `-W clippy::type-complexity` implied by `-W clippy::all`
+    = help: to override `-W clippy::all` add `#[allow(clippy::type_complexity)]`
+
+warning: large size difference between variants
+  --> crates\elora-core\src\fs\mod.rs:92:1
+   |
+92 | / enum EntrySource {
+93 | |     Real(std::fs::DirEntry),
+   | |     ----------------------- the largest variant contains at least 600 bytes
+94 | |     /// Metadata captured when the directory was listed (`None`: it could not be read).
+95 | |     /// Only fakes create these.
+96 | |     #[cfg_attr(not(test), allow(dead_code))]
+97 | |     Fixed(Option<FsMetadata>),
+   | |     ------------------------- the second-largest variant contains at least 24 bytes
+98 | | }
+   | |_^ the entire enum is at least 600 bytes
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#large_enum_vari
+ant
+   = note: `-W clippy::large-enum-variant` implied by `-W clippy::all`
+   = help: to override `-W clippy::all` add `#[allow(clippy::large_enum_variant)]`
+help: consider boxing the large fields or introducing indirection in some other way to reduce the total size of the enu
+m
+   |
+93 -     Real(std::fs::DirEntry),
+93 +     Real(Box<std::fs::DirEntry>),
+   |
+
+warning: `elora-core` (lib) generated 2 warnings
+    Checking elora-engine v0.1.0 (C:\Users\kotla\Desktop\elora-x\crates\elora-engine)
+warning: used `expect()` on a `Result` value
+  --> crates\elora-core\examples\duplicates.rs:42:21
+   |
+42 |     let mut index = Index::open(&database).expect("open index");
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: if this value is an `Err`, it will panic
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#expect_used
+   = note: requested on the command line with `-W clippy::expect-used`
+
+warning: used `expect()` on a `Result` value
+  --> crates\elora-core\examples\duplicates.rs:43:16
+   |
+43 |     let root = std::path::absolute(&root).expect("absolute path");
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: if this value is an `Err`, it will panic
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#expect_used
+
+warning: used `expect()` on a `Result` value
+  --> crates\elora-core\examples\duplicates.rs:45:5
+   |
+45 |     registry.refresh(&mut index).expect("refresh volumes");
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: if this value is an `Err`, it will panic
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#expect_used
+
+warning: used `expect()` on a `Result` value
+  --> crates\elora-core\examples\duplicates.rs:57:16
+   |
+57 |       let scan = index
+   |  ________________^
+58 | |         .scan(
+59 | |             &lease,
+60 | |             &scope,
+...  |
+69 | |         .expect("scan");
+   | |_______________________^
+   |
+   = note: if this value is an `Err`, it will panic
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#expect_used
+
+warning: used `expect()` on a `Result` value
+   --> crates\elora-core\examples\duplicates.rs:92:18
+    |
+ 92 |       let report = index
+    |  __________________^
+ 93 | |         .find_duplicates(
+ 94 | |             &lease,
+ 95 | |             scan.root_id,
+...   |
+103 | |         .expect("duplicates");
+    | |_____________________________^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#expect_used
+
+warning: `elora-core` (example "duplicates") generated 5 warnings
+warning: used `expect()` on a `Result` value
+  --> crates\elora-core\examples\scan.rs:27:16
+   |
+27 |     let root = std::path::absolute(&root).expect("absolute path");
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: if this value is an `Err`, it will panic
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#expect_used
+   = note: requested on the command line with `-W clippy::expect-used`
+
+warning: used `expect()` on a `Result` value
+  --> crates\elora-core\examples\scan.rs:56:21
+   |
+56 |     let mut index = Index::open(&database).expect("open index");
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: if this value is an `Err`, it will panic
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#expect_used
+
+warning: used `expect()` on a `Result` value
+  --> crates\elora-core\examples\scan.rs:60:5
+   |
+60 |     registry.refresh(&mut index).expect("refresh volumes");
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: if this value is an `Err`, it will panic
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#expect_used
+
+warning: used `expect()` on an `Option` value
+  --> crates\elora-core\examples\scan.rs:65:18
+   |
+65 |       let volume = index
+   |  __________________^
+66 | |         .volume(lease.volume_id)
+67 | |         .expect("volume")
+68 | |         .expect("volume row");
+   | |_____________________________^
+   |
+   = note: if this value is `None`, it will panic
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#expect_used
+
+warning: used `expect()` on a `Result` value
+  --> crates\elora-core\examples\scan.rs:65:18
+   |
+65 |       let volume = index
+   |  __________________^
+66 | |         .volume(lease.volume_id)
+67 | |         .expect("volume")
+   | |_________________________^
+   |
+   = note: if this value is an `Err`, it will panic
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#expect_used
+
+warning: used `expect()` on a `Result` value
+   --> crates\elora-core\examples\scan.rs:98:19
+    |
+ 98 |       let summary = index
+    |  ___________________^
+ 99 | |         .scan(
+100 | |             &lease,
+101 | |             &scope,
+...   |
+107 | |         .expect("scan failed");
+    | |______________________________^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#expect_used
+
+warning: used `expect()` on a `Result` value
+   --> crates\elora-core\examples\scan.rs:128:23
+    |
+128 |           for change in index
+    |  _______________________^
+129 | |             .changes_of_scan(summary.scan_id)
+130 | |             .expect("changes")
+    | |______________________________^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#expect_used
+
+warning: used `expect()` on a `Result` value
+   --> crates\elora-core\examples\scan.rs:147:17
+    |
+147 |     for file in index.largest_files(summary.root_id, 5).expect("query") {
+    |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: if this value is an `Err`, it will panic
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#expect_used
+
+warning: `elora-core` (example "scan") generated 8 warnings
+warning: methods called `from_*` usually take no `self`
+   --> crates\elora-core\src\fs\fake.rs:213:29
+    |
+213 |     pub(crate) fn from_call(mut self, n: u64) -> Self {
+    |                             ^^^^^^^^
+    |
+    = help: consider choosing a less ambiguous name
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#wrong_self_con
+vention
+    = note: `-W clippy::wrong-self-convention` implied by `-W clippy::all`
+    = help: to override `-W clippy::all` add `#[allow(clippy::wrong_self_convention)]`
+
+warning: `elora-core` (lib test) generated 3 warnings (2 duplicates)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 2.02s

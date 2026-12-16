@@ -1,7 +1,9 @@
 ELORA ROADMAP
 =============
 Last updated: 2026-12-15
-STATUS: PHASE A (elora-core multi-volume) CLOSED 2026-12-15. Phase B not started; its first step needs explicit approval.
+STATUS: PHASE A (elora-core multi-volume) CLOSED 2026-12-15. Phase B step 1 (B1, read-only handle) implemented and verified
+on Windows and Linux; closure awaits user acceptance. Phase B step 2 (B2, elora-engine) implemented under the approved plan
+and verified on Windows and Linux; awaiting user review. No Phase C work started.
 Guide for subsequent sessions. Read together with CLAUDE.md and the latest verification reports.
 Update this file when a step is closed.
 
@@ -320,17 +322,57 @@ A4b-5  CLOSED (2026-12-15). Review: verify/PHASE_A_EXIT.md. All requirements met
     Windows records current (Linux 329 + 5, Windows 330 + 5, fmt and Clippy at baseline on both). B1 resolved by decision (A4b-4); D1
     (121 = Suspect) confirmed; D2 (read-only handle) moved to Phase B step 1.
 
+B1  Read-only handle for the engine (Phase B step 1, decision D2; "B1" here is the step, not the closed Phase A blocker).
+    IMPLEMENTED; verified on Windows and Linux 2026-12-15; closure awaits user acceptance. Report: verify/B1_REPORT.md; logs
+    verify/b1_windows.txt, verify/b1_clippy_windows.txt, verify/b1_b2_linux.txt, verify/b1_b2_clippy_linux.txt. Index::reader() -> IndexReader (index/reader.rs): own read-only WAL connection, only the read
+    queries and the volume model (VolumeInfo), no scan, no writes, no staging. Shares the process lock and throw-away scratch
+    directory with its Index, so it may outlive the Index; one handle per thread (Send, not Sync). Read-query bodies moved to
+    &Connection functions shared by Index and IndexReader. No new dependency, migration or Cargo.toml/Cargo.lock change.
+    Windows: library 337 + crash_recovery 5 passed, 0 failed; privileged 2 ignored; fmt clean; Clippy lib 2, lib test 3 (2
+    duplicates), examples 13 = baseline, no warning in new/changed files. Linux: run on the B2 tree (it contains B1; no separate
+    B1-only run), all 10 index::reader::tests pass; full results under B2 below. B1's 336 + 5 expectation was arithmetic (339 - 3 B2
+    reader tests). No verification item remains open for B1.
+
+B2  elora-engine (Phase B step 2; approved plan: verify/B2_PLAN.md).
+    IMPLEMENTED; verified on Windows and Linux 2026-12-15; awaiting user review. Report: verify/B2_REPORT.md; logs
+    verify/b2_windows.txt, verify/b2_fmt_windows.txt, verify/b2_clippy_windows.txt, verify/b1_b2_linux.txt,
+    verify/b1_b2_clippy_linux.txt.
+    Added workspace member crates/elora-engine with only path dependency elora-core and no external crates. Core read API
+    gained IndexReader methods root_totals, category_totals, largest_directories, completed_scans, size_statistics,
+    large_files, old_large_files (ordinary read-only SQL, shared PathResolver over &Connection, no migration/write path).
+    Engine provides volume-keyed Analysis (BTreeMap<VolumeId, VolumeAnalysis>), offline/read-only skip (offline wins),
+    never-scanned/stale freshness with configurable 7-day default, per-root median/MAD statistics and robust outliers, completed-
+    scan growth (partial/unknown/negative handling), time-to-full forecast (FullNow checked before non-positive growth; sample-
+    trend fallback), four deterministic rules (large_file, old_large_file, duplicate_files, large_directory) with evidence,
+    heuristic configurable confidence/risk, score = reclaimable_bytes * confidence * (1 - risk), and duplicate action planning
+    (Leave default; explicit Delete/HardLink; aliases included; keeper newest modified then smallest path; whole-group Leave for
+    protected/unverified paths; same-volume hard-link only; no filesystem operations). ProtectionPolicy keeps built-ins, supports
+    relative/absolute additions, case-insensitive lexical matching, directory ancestor/descendant handling, conservative mapping
+    and fail-closed unverified paths. Production IndexReader calls live only in collect.rs (boundary test enforces it).
+    Windows: core lib 340 + crash_recovery 5 passed, privileged 2 ignored; engine lib 30 + boundary 2 + integration 3 passed;
+    fmt clean; Clippy core lib 2, lib test 3 (2 duplicates), examples 13 = Windows baseline, engine all targets 0 warnings.
+    Mutation checks in a discarded scratch copy: threshold, scoring, keeper and protection mutations each failed the targeted
+    test. Linux (Ubuntu 24.04, rustc/cargo 1.97.1, --locked, B2 tree): core lib 339 + crash_recovery 5 passed, privileged 2 ignored;
+    engine lib 30 + boundary 2 + integration 3 passed; identical as root and as uid 65534 (unreadable-directory tests really run);
+    fmt clean; Clippy core lib 1, lib test 2 (1 duplicate), examples 13 = Linux baseline, engine all targets 0 warnings.
+    Why 339 on Linux, not the 340 + 5 expected earlier (wrong expectation, not a defect): Windows runs 5 core tests Linux does
+    not (4 windows_* in scan.rs + windows_scopes_ignore_case), Linux runs 4 Windows does not (3 cfg(unix) in scan.rs +
+    unix_scopes_respect_case); net Windows = Linux + 1, same gap as 329 vs 330 since A4b-3. Confirmed by a test-name diff of
+    verify/b2_windows.txt against the Linux test list. Remaining for closure: user review of verify/B2_REPORT.md.
+
 
 5. LATER PHASES
 ---------------
 B  elora-engine (after A; A is closed)
-   Step 1: a dedicated read-only handle for the engine (decision D2): only reads and the volume model (volume_id, media class,
-   online, read_only, freshness), no scan, no writes. Needs its own plan and explicit approval before any code.
-   Model keyed by volume_id; features; statistics (outliers, per-volume growth and
-   time-to-full forecast); rule pack; recommendations with evidence; scoring
-   reclaimable x confidence x (1 - risk). Duplicate actions: delete / hard-link / leave
-   (hard-link only within one volume), protected paths, which copy to keep.
-   Skip offline and read-only volumes, flag stale data.
+   Step 1: IMPLEMENTED (verified on Windows and Linux 2026-12-15; closure awaits user acceptance). Dedicated read-only handle for the engine
+   (decision D2): Index::reader() -> IndexReader in elora-core, only reads and the volume model (volume_id, media class,
+   online, read_only, freshness), no scan, no writes. Report: verify/B1_REPORT.md; details in section 3 under B1.
+   Step 2: IMPLEMENTED under verify/B2_PLAN.md (verified on Windows and Linux 2026-12-15; awaiting user review). Report:
+   verify/B2_REPORT.md; details in section 3 under B2. crates/elora-engine provides the volume-keyed model, statistics
+   (outliers, per-volume growth, time-to-full forecast), four-rule pack, recommendations with evidence, scoring
+   reclaimable x confidence x (1 - risk), and duplicate action planning (delete / hard-link / leave; Leave default;
+   hard-link only within one volume; protected paths; keeper selection; no filesystem operations). Skips offline and
+   read-only volumes and flags stale data; production IndexReader access is confined to collect.rs.
 
 C  Secure cleanup executor
    Dry-run plan, Recycle Bin by default, protected-path denylist, audit log, re-verify size
@@ -363,5 +405,9 @@ E  React + TypeScript + Tailwind UI
 7. NEXT ACTION
 --------------
 Phase A is CLOSED (2026-12-15). Nothing is open in Phase A.
-NEXT ACTION (user): approve a plan for Phase B step 1 (the dedicated read-only handle). Do not start Phase B code before that approval.
+Phase B step 1 (B1, read-only handle) is IMPLEMENTED and verified on Windows and Linux (Linux run on the B2 tree).
+Phase B step 2 (B2, elora-engine) is IMPLEMENTED under the approved plan and verified on Windows and Linux (core 339 + 5,
+engine 30 + 2 + 3; fmt and Clippy at baseline; the 339 vs 340 gap is explained in section 3 under B2).
+NEXT ACTION (user): review verify/B2_REPORT.md and accept (close) B1 and B2. Do not start Phase C or any unapproved step until
+the next plan is explicitly approved.
 Carried-forward gates: see section 4 and verify/PHASE_A_EXIT.md section 5.

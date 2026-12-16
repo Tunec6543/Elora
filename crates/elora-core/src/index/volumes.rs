@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use rusqlite::{OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension, Row};
 
 use super::{Index, from_sql_integer, to_sql_integer, unix_now};
 use crate::volume::identity::Candidate;
@@ -102,27 +102,99 @@ impl RawVolume {
     }
 }
 
+// Read-only queries. They take the connection explicitly so that both [`Index`] and the
+// read-only handle ([`super::IndexReader`]) use exactly the same SQL.
+pub(crate) fn volumes(connection: &Connection) -> Result<Vec<VolumeInfo>> {
+    let mut statement =
+        connection.prepare(&format!("SELECT {VOLUME_COLUMNS} FROM volumes ORDER BY id"))?;
+    let rows = statement
+        .query_map([], raw_volume)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    rows.into_iter().map(RawVolume::into_info).collect()
+}
+
+pub(crate) fn volume(connection: &Connection, id: VolumeId) -> Result<Option<VolumeInfo>> {
+    let raw = connection
+        .query_row(
+            &format!("SELECT {VOLUME_COLUMNS} FROM volumes WHERE id = ?1"),
+            [id.0],
+            raw_volume,
+        )
+        .optional()?;
+    raw.map(RawVolume::into_info).transpose()
+}
+
+pub(crate) fn roots_of_volume(connection: &Connection, id: VolumeId) -> Result<Vec<RootInfo>> {
+    let mut statement = connection.prepare(
+        "SELECT id, volume_id, relative_path FROM roots WHERE volume_id = ?1 ORDER BY id",
+    )?;
+    let rows = statement
+        .query_map([id.0], |row| {
+            Ok(RootInfo {
+                id: row.get(0)?,
+                volume_id: VolumeId(row.get(1)?),
+                scope: row.get(2)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn root(connection: &Connection, root_id: i64) -> Result<Option<RootInfo>> {
+    Ok(connection
+        .query_row(
+            "SELECT id, volume_id, relative_path FROM roots WHERE id = ?1",
+            [root_id],
+            |row| {
+                Ok(RootInfo {
+                    id: row.get(0)?,
+                    volume_id: VolumeId(row.get(1)?),
+                    scope: row.get(2)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(crate) fn volume_samples(
+    connection: &Connection,
+    id: VolumeId,
+    limit: usize,
+) -> Result<Vec<VolumeSample>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut statement = connection.prepare(
+        "SELECT captured_at, total_bytes, available_bytes FROM (
+             SELECT id, captured_at, total_bytes, available_bytes FROM volume_samples
+             WHERE volume_id = ?1 ORDER BY captured_at DESC, id DESC LIMIT ?2
+         ) ORDER BY captured_at, id",
+    )?;
+    let rows = statement
+        .query_map(rusqlite::params![id.0, limit], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(captured_at, total, available)| {
+            Ok(VolumeSample {
+                captured_at,
+                total_bytes: from_sql_integer(total)?,
+                available_bytes: from_sql_integer(available)?,
+            })
+        })
+        .collect()
+}
+
 impl Index {
     pub fn volumes(&self) -> Result<Vec<VolumeInfo>> {
-        let mut statement = self
-            .connection()
-            .prepare(&format!("SELECT {VOLUME_COLUMNS} FROM volumes ORDER BY id"))?;
-        let rows = statement
-            .query_map([], raw_volume)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter().map(RawVolume::into_info).collect()
+        volumes(self.connection())
     }
 
     pub fn volume(&self, id: VolumeId) -> Result<Option<VolumeInfo>> {
-        let raw = self
-            .connection()
-            .query_row(
-                &format!("SELECT {VOLUME_COLUMNS} FROM volumes WHERE id = ?1"),
-                [id.0],
-                raw_volume,
-            )
-            .optional()?;
-        raw.map(RawVolume::into_info).transpose()
+        volume(self.connection(), id)
     }
 
     pub fn set_scan_policy(&self, id: VolumeId, policy: ScanPolicy) -> Result<()> {
@@ -140,36 +212,11 @@ impl Index {
     }
 
     pub fn roots_of_volume(&self, id: VolumeId) -> Result<Vec<RootInfo>> {
-        let mut statement = self.connection().prepare(
-            "SELECT id, volume_id, relative_path FROM roots WHERE volume_id = ?1 ORDER BY id",
-        )?;
-        let rows = statement
-            .query_map([id.0], |row| {
-                Ok(RootInfo {
-                    id: row.get(0)?,
-                    volume_id: VolumeId(row.get(1)?),
-                    scope: row.get(2)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        roots_of_volume(self.connection(), id)
     }
 
     pub fn root(&self, root_id: i64) -> Result<Option<RootInfo>> {
-        Ok(self
-            .connection()
-            .query_row(
-                "SELECT id, volume_id, relative_path FROM roots WHERE id = ?1",
-                [root_id],
-                |row| {
-                    Ok(RootInfo {
-                        id: row.get(0)?,
-                        volume_id: VolumeId(row.get(1)?),
-                        scope: row.get(2)?,
-                    })
-                },
-            )
-            .optional()?)
+        root(self.connection(), root_id)
     }
 
     /// Forgets everything indexed for a volume (all its roots, scans and changes)
@@ -213,31 +260,7 @@ impl Index {
 
     /// The most recent samples of a volume, oldest first.
     pub fn volume_samples(&self, id: VolumeId, limit: usize) -> Result<Vec<VolumeSample>> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut statement = self.connection().prepare(
-            "SELECT captured_at, total_bytes, available_bytes FROM (
-                 SELECT id, captured_at, total_bytes, available_bytes FROM volume_samples
-                 WHERE volume_id = ?1 ORDER BY captured_at DESC, id DESC LIMIT ?2
-             ) ORDER BY captured_at, id",
-        )?;
-        let rows = statement
-            .query_map(rusqlite::params![id.0, limit], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.into_iter()
-            .map(|(captured_at, total, available)| {
-                Ok(VolumeSample {
-                    captured_at,
-                    total_bytes: from_sql_integer(total)?,
-                    available_bytes: from_sql_integer(available)?,
-                })
-            })
-            .collect()
+        volume_samples(self.connection(), id, limit)
     }
 
     // ---- used by the registry ----

@@ -144,7 +144,7 @@ impl Index {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut resolver = PathResolver::new(self)?;
+        let mut resolver = PathResolver::new(self.connection())?;
         let (mut checked, mut matched) = (0_u32, 0_u32);
         for (parent, name, size) in rows {
             let Some(parent) = parent else { continue };

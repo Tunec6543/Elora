@@ -409,7 +409,7 @@ impl Index {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut resolver = PathResolver::new(self)?;
+        let mut resolver = PathResolver::new(self.connection())?;
         let mut candidates = Vec::with_capacity(rows.len());
         for (index, (parent, name, size, modified)) in rows.into_iter().enumerate() {
             if index % 4096 == 0 {
