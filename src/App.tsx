@@ -7,7 +7,7 @@ import {
   ShieldCheck, Sparkles, Sun, Trash2, X
 } from "lucide-react";
 import {
-  BackendUnavailableError, browseDirectory, cancelAnalysis, cancelScan, executeCleanup,
+  browseDirectory, cancelAnalysis, cancelScan, executeCleanup,
   getBackendStatus, getCachedAnalysis, getDashboard, getHistory, isTauri, listenAnalysisProgress,
   listenScanProgress, previewCleanup, runAnalysis, startScan
 } from "./lib/bridge";
@@ -17,11 +17,13 @@ import type {
   ScanProgressView, VolumeAnalysisView, VolumeView
 } from "./lib/bridge";
 import {
-  BLOCK_REASON_LABELS, CATEGORY_COLORS, REFUSAL_LABELS, RULE_LABELS, RULE_TITLES,
-  SKIP_REASON_LABELS, basename, errorMessage, formatBytes, formatDate, formatDateTime,
+  CATEGORY_COLORS, basename, errorMessage, formatBytes, formatDate, formatDateTime,
   formatDuration, formatNumber, formatRelativeAge, humanizeCode
 } from "./lib/format";
 import { useI18n } from "./lib/I18nContext";
+import type { I18nValue } from "./lib/I18nContext";
+import type { MessageKey } from "./lib/i18n";
+import { en } from "./lib/messages.en";
 import { LanguageSwitch } from "./lib/LanguageSwitch";
 
 type Page = "Overview" | "Drives" | "Analysis" | "Recommendations" | "History" | "Cleanup";
@@ -35,25 +37,127 @@ const nav: { name: Page; icon: LucideIcon }[] = [
   { name: "Cleanup", icon: Trash2 }
 ];
 
+type TFn = I18nValue["t"];
+type TnFn = I18nValue["tn"];
+
+const PAGE_LABEL_KEYS: Record<Page, MessageKey> = {
+  Overview: "page.overview",
+  Drives: "page.drives",
+  Analysis: "page.analysis",
+  Recommendations: "page.recommendations",
+  History: "page.history",
+  Cleanup: "page.cleanup"
+};
+
+const PAGE_DESC_KEYS: Record<Exclude<Page, "Overview">, MessageKey> = {
+  Drives: "page.drives.desc",
+  Analysis: "page.analysis.desc",
+  Recommendations: "page.recommendations.desc",
+  History: "page.history.desc",
+  Cleanup: "page.cleanup.desc"
+};
+
+// Stored in `backendError` when the Rust backend is not reachable, so the banner
+// is translated at render time and follows runtime language switches.
+const BACKEND_NOT_CONNECTED = "__backend_not_connected__";
+
+// Backend-provided English sentences that have a dictionary entry. Matched by exact
+// text; anything unknown is shown as received (never guessed or rewritten).
+const BACKEND_TEXT_KEYS = new Map<string, MessageKey>(
+  (
+    [
+      "recs.note.largeDirectory",
+      "recs.note.duplicates",
+      "recs.note.notSelectable",
+      "dup.groupNote",
+      "dup.reason.keeper",
+      "dup.reason.hard_link",
+      "backendNote.linux"
+    ] as MessageKey[]
+  ).map((key) => [en[key], key])
+);
+
+const CATEGORY_KEY_BY_NAME = new Map<string, string>(
+  (Object.keys(en) as MessageKey[])
+    .filter((key) => key.startsWith("category."))
+    .map((key) => [en[key], key.slice("category.".length)])
+);
+
+/** Translates a machine code through `<prefix>.<code>`; falls back to the raw code. */
+function codeLabel(t: TFn, prefix: string, code: string | null | undefined, fallback?: string): string {
+  if (!code) return fallback ?? "";
+  const key = `${prefix}.${code}`;
+  return key in en ? t(key as MessageKey) : (fallback ?? humanizeCode(code));
+}
+
+function ruleTag(t: TFn, ruleId: string): string {
+  return codeLabel(t, `rule.${ruleId}`, "tag", ruleId.toUpperCase());
+}
+
+function ruleTitle(t: TFn, ruleId: string, fallback: string): string {
+  return codeLabel(t, `rule.${ruleId}`, "title", fallback);
+}
+
+function ruleShortTitle(t: TFn, ruleId: string, fallback: string): string {
+  return ruleId === "large_directory" ? t("rule.large_directory.short") : ruleTitle(t, ruleId, fallback);
+}
+
+function categoryLabel(t: TFn, key: string, name: string): string {
+  return codeLabel(t, "category", key, name);
+}
+
+function categoryNameLabel(t: TFn, name: string): string {
+  const key = CATEGORY_KEY_BY_NAME.get(name);
+  return key ? codeLabel(t, "category", key, name) : name;
+}
+
+function backendText(t: TFn, text: string): string {
+  const key = BACKEND_TEXT_KEYS.get(text);
+  return key ? t(key) : text;
+}
+
+function backendNoteText(t: TFn, backend: { name: string; note: string }): string {
+  const known = BACKEND_TEXT_KEYS.get(backend.note);
+  if (known) return t(known);
+  if (backend.note.startsWith(`${backend.name}: the Windows Recycle Bin backend`)) {
+    return t("backendNote.windows", { name: backend.name });
+  }
+  if (backend.note.startsWith(`${backend.name}: no verified removal backend`)) {
+    return t("backendNote.other", { name: backend.name });
+  }
+  return backend.note;
+}
+
+function duplicateReasonText(t: TFn, reason: string): string {
+  return BACKEND_TEXT_KEYS.has(reason) ? backendText(t, reason) : codeLabel(t, "dup.reason", reason);
+}
+
+function formatDecimal(intl: string, value: number): string {
+  return new Intl.NumberFormat(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(value);
+}
+
 type Notice = { kind: "info" | "error" | "success"; text: string };
 type SelectionEntry = {
   key: string;
   volumeId: number;
-  label: string;
+  /** Rule id for recommendations, null for duplicate copies; the label is built at render time. */
+  ruleId: string | null;
+  title: string;
   detail: string;
   size: number;
   selection: CleanupSelection;
 };
 
-const METADATA_WARNING =
-  "Windows Recycle Bin backend is not implemented in this build; execution fails closed and removes nothing.";
-
 function duplicateKey(volumeId: number, groupHash: string, copyPath: string): string {
   return `dup:${volumeId}:${groupHash}:${copyPath}`;
 }
 
+function entryLabel(t: TFn, entry: SelectionEntry): string {
+  return entry.ruleId === null ? t("items.duplicateCopy") : ruleShortTitle(t, entry.ruleId, entry.title);
+}
+
 function App() {
-  const { t } = useI18n();
+  const { t, tn, intl } = useI18n();
   const [page, setPage] = useState<Page>("Overview");
   const [dark, setDark] = useState(false);
   const [booted, setBooted] = useState(false);
@@ -89,7 +193,7 @@ function App() {
 
     async function boot() {
       if (!isTauri()) {
-        setBackendError(new BackendUnavailableError().message);
+        setBackendError(BACKEND_NOT_CONNECTED);
         setBooted(true);
         return;
       }
@@ -138,7 +242,7 @@ function App() {
 
   async function handleScan(path?: string) {
     if (!isTauri()) {
-      setNotice({ kind: "error", text: new BackendUnavailableError().message });
+      setNotice({ kind: "error", text: t("error.backendUnavailable") });
       return;
     }
     if (scanning) return;
@@ -146,17 +250,26 @@ function App() {
     setScanProgress(null);
     setNotice({
       kind: "info",
-      text: path ? `Scanning ${path}…` : "Scanning connected storage…"
+      text: path ? t("notice.scanningPath", { path }) : t("notice.scanningStorage")
     });
     try {
       const result = await startScan(path);
       setNotice({
         kind: "success",
-        text:
-          `Scan complete · ${result.volumeLabel}${result.scope ? ` · ${result.scope}` : ""} · ` +
-          `${formatNumber(result.files)} files, ${formatBytes(result.totalBytes)} ` +
-          `(${result.changes.added} added, ${result.changes.modified} modified, ${result.changes.removed} removed)` +
-          (result.skippedDirs > 0 ? ` · ${result.skippedDirs} folders could not be read` : "")
+        text: t("notice.scanComplete", {
+          scope:
+            t("notice.scanScope", { scope: result.volumeLabel }) +
+            (result.scope ? t("notice.scanScope", { scope: result.scope }) : ""),
+          files: tn("count.files", result.files),
+          size: formatBytes(result.totalBytes),
+          added: result.changes.added,
+          modified: result.changes.modified,
+          removed: result.changes.removed,
+          skipped:
+            result.skippedDirs > 0
+              ? t("notice.scanSkipped", { folders: tn("count.folders", result.skippedDirs) })
+              : ""
+        })
       });
       // The index generation moved, so prior analysis and selections no longer apply.
       setAnalysis(null);
@@ -174,7 +287,7 @@ function App() {
   async function handleCancelScan() {
     try {
       await cancelScan();
-      setNotice({ kind: "info", text: "Cancelling scan…" });
+      setNotice({ kind: "info", text: t("notice.cancellingScan") });
     } catch (error) {
       setNotice({ kind: "error", text: errorMessage(error) });
     }
@@ -182,22 +295,23 @@ function App() {
 
   async function handleAnalysis(withDuplicates: boolean) {
     if (!isTauri()) {
-      setNotice({ kind: "error", text: new BackendUnavailableError().message });
+      setNotice({ kind: "error", text: t("error.backendUnavailable") });
       return;
     }
     if (analysisRunning) return;
     setAnalysisRunning(true);
     setAnalysisProgress(null);
-    setNotice({ kind: "info", text: "Running analysis…" });
+    setNotice({ kind: "info", text: t("notice.analysisRunning") });
     try {
       const view = await runAnalysis(withDuplicates);
       setAnalysis(view);
       setSelected({});
       setNotice({
         kind: "success",
-        text:
-          `Analysis complete · ${view.recommendationCount} ${view.recommendationCount === 1 ? "recommendation" : "recommendations"} available for review` +
-          (withDuplicates ? " · duplicate detection included" : "")
+        text: t("notice.analysisComplete", {
+          recs: tn("count.recs", view.recommendationCount),
+          duplicates: withDuplicates ? t("notice.duplicatesIncluded") : ""
+        })
       });
       await refreshData();
     } catch (error) {
@@ -211,7 +325,7 @@ function App() {
   async function handleCancelAnalysis() {
     try {
       await cancelAnalysis();
-      setNotice({ kind: "info", text: "Cancelling analysis…" });
+      setNotice({ kind: "info", text: t("notice.cancellingAnalysis") });
     } catch (error) {
       setNotice({ kind: "error", text: errorMessage(error) });
     }
@@ -227,7 +341,8 @@ function App() {
         next[rec.key] = {
           key: rec.key,
           volumeId: rec.volumeId,
-          label: RULE_TITLES[rec.ruleId] ?? rec.title,
+          ruleId: rec.ruleId,
+          title: rec.title,
           detail: rec.path,
           size: rec.reclaimableBytes,
           selection: {
@@ -253,7 +368,8 @@ function App() {
         next[key] = {
           key,
           volumeId: group.volumeId,
-          label: "Duplicate copy",
+          ruleId: null,
+          title: "",
           detail: copyPath,
           size: group.size,
           selection: {
@@ -296,21 +412,21 @@ function App() {
   const headingDate = useMemo(
     () =>
       new Date()
-        .toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric", year: "numeric" })
+        .toLocaleDateString(intl, { weekday: "long", month: "long", day: "numeric", year: "numeric" })
         .toUpperCase(),
-    []
+    [intl]
   );
   const greeting = useMemo(() => {
     const hour = new Date().getHours();
-    if (hour < 12) return "Good morning.";
-    if (hour < 18) return "Good afternoon.";
-    return "Good evening.";
-  }, []);
+    if (hour < 12) return t("greeting.morning");
+    if (hour < 18) return t("greeting.afternoon");
+    return t("greeting.evening");
+  }, [t]);
 
   function openCleanup() {
     if (selectionEntries.length === 0) {
       setPage("Cleanup");
-      setNotice({ kind: "info", text: "Select at least one recommendation or duplicate copy before reviewing cleanup." });
+      setNotice({ kind: "info", text: t("notice.selectBeforeCleanup") });
       return;
     }
     setCleanupOpen(true);
@@ -318,25 +434,37 @@ function App() {
 
   function handleExecuted(result: CleanupResult) {
     setSelected({});
-    const modeLabel = result.mode === "recycle_bin" ? "recycle-bin cleanup" : "permanent cleanup";
+    const modeLabel = result.mode === "recycle_bin" ? t("notice.mode.recycle") : t("notice.mode.permanent");
     const failed = result.summary.failed + result.summary.partial;
     if (result.refusal) {
       setNotice({
         kind: "error",
-        text: `Cleanup refused (${humanizeCode(result.refusal)}): ${REFUSAL_LABELS[result.refusal] ?? "nothing was removed."}`
+        text: t("notice.cleanupRefused", {
+          code: humanizeCode(result.refusal),
+          reason: codeLabel(t, "refusal", result.refusal, t("notice.cleanupRefusalFallback"))
+        })
       });
     } else if (failed > 0 || result.summary.completed === 0) {
       setNotice({
         kind: "error",
-        text:
-          `${modeLabel} failed closed · ${failed} item${failed === 1 ? "" : "s"} failed · ` +
-          `${result.affectedBytes > 0 ? `${formatBytes(result.affectedBytes)} affected` : "nothing was removed"}` +
-          (result.backend.removalSupported ? "" : ` · ${result.backend.note}`)
+        text: t("notice.cleanupFailed", {
+          mode: modeLabel,
+          failed,
+          affected:
+            result.affectedBytes > 0
+              ? t("notice.cleanupFailedAffected", { size: formatBytes(result.affectedBytes) })
+              : t("notice.cleanupNothingRemoved"),
+          backend: result.backend.removalSupported ? "" : ` · ${backendNoteText(t, result.backend)}`
+        })
       });
     } else {
       setNotice({
         kind: "success",
-        text: `${modeLabel} completed · ${result.summary.completed} item${result.summary.completed === 1 ? "" : "s"} removed · ${formatBytes(result.affectedBytes)} affected`
+        text: t("notice.cleanupCompleted", {
+          mode: modeLabel,
+          items: tn("count.items", result.summary.completed),
+          size: formatBytes(result.affectedBytes)
+        })
       });
     }
     void refreshData();
@@ -344,26 +472,28 @@ function App() {
   }
 
   const footerStatus = backendError
-    ? "Backend unavailable"
+    ? t("app.backendUnavailable")
     : backend
       ? backend.removalSupported
-        ? `Cleanup backend ready · ${backend.name}`
-        : "Cleanup preview only on this platform"
-      : "Connecting to backend…";
+        ? t("app.backendReady", { name: backend.name })
+        : t("app.previewOnly")
+      : t("app.connectingBackend");
+  const backendErrorText =
+    backendError === BACKEND_NOT_CONNECTED ? t("error.backendUnavailable") : backendError;
 
   return (
     <div className={dark ? "app dark" : "app"}>
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-mark"><span /><i /></div>
-          <div><div className="brand-name">elora</div><div className="brand-caption">STORAGE INTELLIGENCE</div></div>
+          <div><div className="brand-name">elora</div><div className="brand-caption">{t("app.brandCaption")}</div></div>
         </div>
 
-        <div className="workspace-label">WORKSPACE</div>
+        <div className="workspace-label">{t("app.workspaceLabel")}</div>
         <nav className="nav-list">
           {nav.map(({ name, icon: Icon }) => (
             <button key={name} className={`nav-item ${page === name ? "active" : ""}`} onClick={() => setPage(name)}>
-              <Icon size={17} strokeWidth={1.8} /><span>{name}</span>
+              <Icon size={17} strokeWidth={1.8} /><span>{t(PAGE_LABEL_KEYS[name])}</span>
               {name === "Recommendations" && analysis && analysis.recommendationCount > 0 && (
                 <span className="nav-count">{analysis.recommendationCount}</span>
               )}
@@ -375,7 +505,7 @@ function App() {
         </nav>
 
         <div className="sidebar-drive">
-          <div className="drive-heading"><span>YOUR STORAGE</span><MoreHorizontal size={17} /></div>
+          <div className="drive-heading"><span>{t("app.yourStorage")}</span><MoreHorizontal size={17} /></div>
           <div className="mini-drive-icon"><HardDrive size={17} /></div>
           {primaryVolume ? (
             <>
@@ -384,32 +514,32 @@ function App() {
                 <span className={primaryVolume.online ? "status-dot" : "status-dot offline"} />
               </div>
               <div className="mini-drive-sub">
-                {primaryVolume.mountPoint ?? "No mount point"} · {formatBytes(primaryVolume.totalBytes)}
+                {primaryVolume.mountPoint ?? t("app.noMount")} · {formatBytes(primaryVolume.totalBytes)}
               </div>
               <div className="mini-progress"><span style={{ width: `${usedPercent}%` }} /></div>
               <div className="mini-drive-meta">
                 <span>
                   {primaryVolume.availableBytes === null
-                    ? "Capacity unavailable"
-                    : `${formatBytes(primaryVolume.usedBytes)} used`}
+                    ? t("app.capacityUnavailable")
+                    : t("app.usedValue", { size: formatBytes(primaryVolume.usedBytes) })}
                 </span>
                 <span>{primaryVolume.availableBytes === null ? "—" : `${usedPercent}%`}</span>
               </div>
             </>
           ) : (
             <>
-              <div className="mini-drive-title">No volume yet</div>
-              <div className="mini-drive-sub">{booted ? "Refresh or run a scan to detect storage." : "Loading…"}</div>
+              <div className="mini-drive-title">{t("app.noVolumeTitle")}</div>
+              <div className="mini-drive-sub">{booted ? t("app.noVolumeDesc") : t("app.loading")}</div>
             </>
           )}
         </div>
 
         <div className="sidebar-bottom">
-          <div className="privacy-note"><ShieldCheck size={16} /><span>Your data stays on this device.</span></div>
-          <button className="nav-item settings-item" onClick={() => setPage("Overview")}><Settings2 size={17} />Settings</button>
+          <div className="privacy-note"><ShieldCheck size={16} /><span>{t("app.privacy")}</span></div>
+          <button className="nav-item settings-item" onClick={() => setPage("Overview")}><Settings2 size={17} />{t("app.settings")}</button>
           <div className="profile">
             <div className="avatar">E</div>
-            <div><strong>Elora workspace</strong><small>Local environment</small></div>
+            <div><strong>{t("app.workspaceName")}</strong><small>{t("app.localEnv")}</small></div>
             <MoreHorizontal size={17} />
           </div>
         </div>
@@ -417,10 +547,10 @@ function App() {
 
       <main className="main">
         <header className="topbar">
-          <div className="breadcrumb">Workspace <span>/</span> <strong>{page}</strong></div>
+          <div className="breadcrumb">{t("app.workspace")} <span>/</span> <strong>{t(PAGE_LABEL_KEYS[page])}</strong></div>
           <div className="top-actions">
             <div className={backendError ? "local-badge offline" : "local-badge"}>
-              <span /> {backendError ? "BACKEND OFFLINE" : "LOCAL MODE"}
+              <span /> {backendError ? t("app.backendOffline") : t("app.localMode")}
             </div>
             <button className="icon-button" aria-label={t("app.search")} onClick={() => setPage("Analysis")}><Search size={18} /></button>
             <button className="icon-button" aria-label={t("app.help")} onClick={() => setPage("Overview")}><CircleHelp size={18} /></button>
@@ -434,28 +564,28 @@ function App() {
           <div className="page-heading">
             <div>
               <div className="eyebrow">{headingDate}</div>
-              <h1>{page === "Overview" ? greeting : page}</h1>
-              <p>{page === "Overview" ? "Here's what's happening with your storage." : pageDescription(page)}</p>
+              <h1>{page === "Overview" ? greeting : t(PAGE_LABEL_KEYS[page])}</h1>
+              <p>{page === "Overview" ? t("overview.subtitle") : t(PAGE_DESC_KEYS[page])}</p>
             </div>
             <div className="heading-actions">
               <button className="secondary-button" onClick={() => setBrowseOpen(true)} disabled={scanning || !isTauri()}>
-                <FolderOpen size={14} /> Scan a folder…
+                <FolderOpen size={14} /> {t("action.scanFolder")}
               </button>
               <button className="primary-button" onClick={() => { void handleScan(); }} disabled={scanning || !isTauri()}>
                 {scanning ? <span className="spinner" /> : <Play size={15} fill="currentColor" />}
-                {scanning ? "Scanning…" : "Scan storage"}
+                {scanning ? t("action.scanning") : t("action.scanStorage")}
               </button>
             </div>
           </div>
 
           {backendError && (
             <div className="notice error">
-              <AlertTriangle size={16} />{backendError}
+              <AlertTriangle size={16} />{backendErrorText}
               <button onClick={() => setBackendError(null)}><X size={15} /></button>
             </div>
           )}
           {!booted && !backendError && (
-            <div className="notice"><Activity size={16} />Connecting to Elora&apos;s local backend…</div>
+            <div className="notice"><Activity size={16} />{t("app.connectingNotice")}</div>
           )}
           {notice && (
             <div className={`notice ${notice.kind === "error" ? "error" : notice.kind === "success" ? "success" : ""}`}>
@@ -468,11 +598,18 @@ function App() {
             <div className="progress-strip">
               <span className="spinner dark-spinner" />
               <span>
-                {scanning ? "Scanning" : "Last scan progress"}
-                {scanProgress ? ` · ${formatNumber(scanProgress.files)} files · ${formatNumber(scanProgress.dirs)} folders · ${formatBytes(scanProgress.bytes)}${scanProgress.skipped > 0 ? ` · ${scanProgress.skipped} skipped` : ""}` : " · preparing…"}
+                {scanning ? t("progress.scanning") : t("progress.lastScan")}
+                {scanProgress
+                  ? t("progress.scanDetail", {
+                      files: tn("count.files", scanProgress.files),
+                      folders: tn("count.folders", scanProgress.dirs),
+                      bytes: formatBytes(scanProgress.bytes),
+                      skipped: scanProgress.skipped > 0 ? t("progress.scanSkipped", { count: scanProgress.skipped }) : ""
+                    })
+                  : ` · ${t("progress.preparing")}`}
               </span>
               {scanning && (
-                <button className="text-button" onClick={() => { void handleCancelScan(); }}>Cancel scan</button>
+                <button className="text-button" onClick={() => { void handleCancelScan(); }}>{t("action.cancelScan")}</button>
               )}
             </div>
           )}
@@ -480,9 +617,11 @@ function App() {
             <div className="progress-strip">
               <span className="spinner dark-spinner" />
               <span>
-                Analysis · {analysisProgress ? describeAnalysisProgress(analysisProgress) : "preparing…"}
+                {t("progress.analysis", {
+                  detail: analysisProgress ? describeAnalysisProgress(t, analysisProgress) : t("progress.preparing")
+                })}
               </span>
-              <button className="text-button" onClick={() => { void handleCancelAnalysis(); }}>Cancel analysis</button>
+              <button className="text-button" onClick={() => { void handleCancelAnalysis(); }}>{t("action.cancelAnalysis")}</button>
             </div>
           )}
 
@@ -540,7 +679,7 @@ function App() {
             <CleanupPage
               analysis={analysis}
               backend={backend}
-              backendError={backendError}
+              backendError={backendErrorText}
               selected={selected}
               selectionEntries={selectionEntries}
               selectedBytes={selectedBytes}
@@ -558,8 +697,8 @@ function App() {
           )}
 
           <footer className="footer">
-            <span>ELORA <b>0.1.0 · LOCAL</b></span>
-            <span><span className={backendError ? "footer-dot offline" : "footer-dot"} /> {footerStatus} <span className="footer-sep">·</span> Local processing</span>
+            <span>ELORA <b>{t("app.footerVersion")}</b></span>
+            <span><span className={backendError ? "footer-dot offline" : "footer-dot"} /> {footerStatus} <span className="footer-sep">·</span> {t("app.localProcessing")}</span>
           </footer>
         </div>
       </main>
@@ -586,24 +725,28 @@ function App() {
   );
 }
 
-function pageDescription(page: Page) {
-  const descriptions: Record<Page, string> = {
-    Overview: "",
-    Drives: "Explore connected storage and capacity.",
-    Analysis: "Understand how your storage is being used.",
-    Recommendations: "Small, practical ways to keep storage healthy.",
-    History: "A timeline of scans and storage changes.",
-    Cleanup: "Review potential cleanup actions before making changes."
-  };
-  return descriptions[page];
-}
-
-function describeAnalysisProgress(progress: AnalysisProgressView): string {
-  const stage = progress.stage ? ` · ${humanizeCode(progress.stage)}` : "";
+function describeAnalysisProgress(t: TFn, progress: AnalysisProgressView): string {
+  const stage = progress.stage
+    ? t("progress.stageSuffix", { stage: codeLabel(t, "progress.stage", progress.stage) })
+    : "";
+  const phase = codeLabel(t, "progress.phase", progress.phase);
   if (progress.phase === "duplicates") {
-    return `duplicates${progress.scope !== null && progress.scope !== "" ? ` in ${progress.scope}` : progress.rootId !== null ? ` in root #${progress.rootId}` : ""}${stage} · ${formatNumber(progress.filesDone)}/${formatNumber(progress.filesTotal)} files · ${formatBytes(progress.bytesRead)} read`;
+    const where =
+      progress.scope !== null && progress.scope !== ""
+        ? t("progress.duplicatesInScope", { scope: progress.scope })
+        : progress.rootId !== null
+          ? t("progress.duplicatesInRoot", { id: progress.rootId })
+          : "";
+    return t("progress.duplicates", {
+      phase,
+      where,
+      stage,
+      done: formatNumber(progress.filesDone),
+      total: formatNumber(progress.filesTotal),
+      bytes: formatBytes(progress.bytesRead)
+    });
   }
-  return `${humanizeCode(progress.phase)}${stage}`;
+  return `${phase}${stage}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -622,6 +765,7 @@ function Overview(props: {
   onGoTo: (page: Page) => void;
 }) {
   const { dashboard, analysis, history, primaryVolume, usedPercent, scanning, onScan, onScanFolder, onGoTo } = props;
+  const { t, tn } = useI18n();
 
   const onlineVolumes = useMemo(
     () => (dashboard?.volumes ?? []).filter((volume) => volume.online),
@@ -640,8 +784,8 @@ function Overview(props: {
 
   const latestScan = history[0] ?? null;
   const lastScanLabel = primaryVolume?.lastScannedAt
-    ? `Last scan · ${formatRelativeAge(primaryVolume.lastScannedAt)}`
-    : "No completed scan yet";
+    ? t("overview.lastScan", { age: formatRelativeAge(primaryVolume.lastScannedAt) })
+    : t("overview.noScanYet");
 
   const categories = dashboard?.categories ?? [];
 
@@ -651,8 +795,8 @@ function Overview(props: {
         <div className="panel empty-panel">
           <EmptyState
             icon={HardDrive}
-            title="No storage data yet"
-            description={isTauri() ? "Waiting for the local index and volume registry to respond." : "Start the desktop app to read connected volumes and indexed files."}
+            title={t("overview.noData.title")}
+            description={isTauri() ? t("overview.noData.descTauri") : t("overview.noData.descBrowser")}
           />
         </div>
       )}
@@ -661,35 +805,35 @@ function Overview(props: {
           <section className="metric-grid">
             <Metric
               icon={Database}
-              label="TOTAL STORAGE"
+              label={t("metric.totalStorage")}
               value={formatBytes(totalCapacity)}
-              note={`Across ${onlineVolumes.length} connected ${onlineVolumes.length === 1 ? "drive" : "drives"}`}
+              note={t("metric.acrossDrives", { drives: tn("count.drivesConnected", onlineVolumes.length) })}
               trend="neutral"
             />
             <Metric
               icon={HardDrive}
-              label="SPACE USED"
-              value={capacityComplete ? formatBytes(totalUsed) : "Unavailable"}
-              note={usedPct !== null ? `${usedPct}% of total capacity` : "Capacity not reported by the OS"}
+              label={t("metric.spaceUsed")}
+              value={capacityComplete ? formatBytes(totalUsed) : t("metric.unavailable")}
+              note={usedPct !== null ? t("metric.usedOfTotal", { pct: usedPct }) : t("metric.capacityNotReported")}
               trend="up"
             />
             <Metric
               icon={Folder}
-              label="FILES INDEXED"
+              label={t("metric.filesIndexed")}
               value={formatNumber(dashboard.totalFilesIndexed)}
               note={lastScanLabel}
               trend="neutral"
             />
             <Metric
               icon={Sparkles}
-              label="RECOMMENDATIONS"
-              value={analysis ? formatNumber(analysis.recommendationCount) : "Not analyzed"}
+              label={t("metric.recommendations")}
+              value={analysis ? formatNumber(analysis.recommendationCount) : t("metric.notAnalyzed")}
               note={
                 analysis
                   ? analysis.recommendationCount === 0
-                    ? "No recommendations to review"
-                    : "Recommendations available for review"
-                  : "Run analysis to see suggestions"
+                    ? t("overview.noRecs")
+                    : t("overview.recsAvailable")
+                  : t("overview.runAnalysisHint")
               }
               trend="neutral"
             />
@@ -698,30 +842,30 @@ function Overview(props: {
           <section className="dashboard-grid">
             <div className="panel storage-panel">
               <div className="panel-header">
-                <div><div className="panel-kicker">STORAGE OVERVIEW</div><h2>Your space, at a glance</h2></div>
-                <button className="subtle-button" onClick={() => onGoTo("Drives")}>This drive <ChevronDown size={14} /></button>
+                <div><div className="panel-kicker">{t("overview.storageKicker")}</div><h2>{t("overview.storageTitle")}</h2></div>
+                <button className="subtle-button" onClick={() => onGoTo("Drives")}>{t("action.thisDrive")} <ChevronDown size={14} /></button>
               </div>
               {primaryVolume ? (
                 <>
                   <div className="storage-main">
                     <div className="ring-wrap">
-                      <svg viewBox="0 0 220 220" className="storage-ring" role="img" aria-label={`${usedPercent}% of storage used on ${primaryVolume.label}`}>
+                      <svg viewBox="0 0 220 220" className="storage-ring" role="img" aria-label={t("overview.ringAria", { pct: usedPercent, label: primaryVolume.label })}>
                         <circle cx="110" cy="110" r="87" fill="none" stroke="var(--ring-bg)" strokeWidth="17" />
                         <circle cx="110" cy="110" r="87" fill="none" stroke="#bf4121" strokeWidth="17" strokeLinecap="round" strokeDasharray={`${2 * Math.PI * 87 * usedPercent / 100} ${2 * Math.PI * 87}`} transform="rotate(-90 110 110)" />
                       </svg>
                       <div className="ring-center">
                         <strong>{primaryVolume.availableBytes === null ? "—" : `${usedPercent}%`}</strong>
-                        <span>{primaryVolume.availableBytes === null ? "capacity n/a" : "used"}</span>
+                        <span>{primaryVolume.availableBytes === null ? t("overview.capacityNa") : t("overview.used")}</span>
                       </div>
                     </div>
                     <div className="storage-legend">
-                      <div className="legend-total"><span>Used space</span><strong>{formatBytes(primaryVolume.usedBytes)}</strong></div>
-                      <div className="legend-total"><span>Available</span><strong>{formatBytes(primaryVolume.availableBytes)}</strong></div>
+                      <div className="legend-total"><span>{t("overview.usedSpace")}</span><strong>{formatBytes(primaryVolume.usedBytes)}</strong></div>
+                      <div className="legend-total"><span>{t("overview.available")}</span><strong>{formatBytes(primaryVolume.availableBytes)}</strong></div>
                       <div className="legend-divider" />
-                      {categories.length === 0 && <div className="legend-note">No indexed files yet. Run a scan to see categories.</div>}
+                      {categories.length === 0 && <div className="legend-note">{t("overview.noCategories")}</div>}
                       {categories.slice(0, 5).map((category, index) => (
                         <div className="legend-row" key={category.key}>
-                          <span className="legend-name"><i style={{ background: CATEGORY_COLORS[index % CATEGORY_COLORS.length] }} />{category.name}</span>
+                          <span className="legend-name"><i style={{ background: CATEGORY_COLORS[index % CATEGORY_COLORS.length] }} />{categoryLabel(t, category.key, category.name)}</span>
                           <strong>{formatBytes(category.bytes)}</strong>
                         </div>
                       ))}
@@ -729,18 +873,18 @@ function Overview(props: {
                   </div>
                   <div className="storage-bottom">
                     <div><HardDrive size={16} /><strong>{primaryVolume.label}</strong><span>{primaryVolume.mountPoint ?? "—"}</span></div>
-                    <span>{primaryVolume.fileSystem || "Unknown FS"} · {formatBytes(primaryVolume.totalBytes)} · {primaryVolume.online ? "Online" : "Offline"}</span>
+                    <span>{primaryVolume.fileSystem || t("overview.unknownFs")} · {formatBytes(primaryVolume.totalBytes)} · {primaryVolume.online ? t("overview.online") : t("overview.offline")}</span>
                   </div>
                 </>
               ) : (
-                <EmptyState icon={HardDrive} title="No volumes detected" description="Elora has not registered a storage volume yet. Refresh drives or reconnect the device." />
+                <EmptyState icon={HardDrive} title={t("overview.noVolumes.title")} description={t("overview.noVolumes.desc")} />
               )}
             </div>
 
             <div className="panel activity-panel">
               <div className="panel-header">
-                <div><div className="panel-kicker">STORAGE ACTIVITY</div><h2>Space over time</h2></div>
-                <button className="subtle-button" onClick={() => onGoTo("History")}>{history.length} {history.length === 1 ? "scan" : "scans"} <ChevronDown size={14} /></button>
+                <div><div className="panel-kicker">{t("overview.activityKicker")}</div><h2>{t("overview.activityTitle")}</h2></div>
+                <button className="subtle-button" onClick={() => onGoTo("History")}>{tn("count.scans", history.length)} <ChevronDown size={14} /></button>
               </div>
               <ActivityChart samples={dashboard.samples} />
             </div>
@@ -749,40 +893,40 @@ function Overview(props: {
           <section className="lower-grid">
             <div className="panel recommendations-panel">
               <div className="panel-header">
-                <div><div className="panel-kicker">ELORA INSIGHTS</div><h2>Worth a closer look</h2></div>
-                <button className="text-button" onClick={() => onGoTo("Recommendations")}>View all <ArrowUpRight size={14} /></button>
+                <div><div className="panel-kicker">{t("overview.insightsKicker")}</div><h2>{t("overview.insightsTitle")}</h2></div>
+                <button className="text-button" onClick={() => onGoTo("Recommendations")}>{t("action.viewAll")} <ArrowUpRight size={14} /></button>
               </div>
               {analysis === null && (
-                <EmptyState icon={Sparkles} title="Analysis has not been run yet" description="Run analysis on the Analysis page to get evidence-based recommendations from your indexed files." compact />
+                <EmptyState icon={Sparkles} title={t("overview.noAnalysis.title")} description={t("overview.noAnalysis.desc")} compact />
               )}
               {analysis !== null && recommendations.length === 0 && (
-                <EmptyState icon={CheckCircle2} title="No recommendations right now" description="Elora's rules did not flag any large files, old files, duplicates or large folders with the current thresholds." compact />
+                <EmptyState icon={CheckCircle2} title={t("overview.allClear.title")} description={t("overview.allClear.desc")} compact />
               )}
               {recommendations.slice(0, 3).map((rec) => (
                 <Insight
                   key={rec.key}
                   icon={rec.ruleId === "duplicate_files" ? FileSearch : rec.ruleId === "large_directory" ? Folder : FolderOpen}
-                  title={rec.title}
-                  detail={`${rec.path}${rec.stale ? " · based on a stale scan" : ""}`}
+                  title={ruleTitle(t, rec.ruleId, rec.title)}
+                  detail={`${rec.path}${rec.stale ? t("overview.staleSuffix") : ""}`}
                   size={formatBytes(rec.reclaimableBytes)}
-                  tag={rec.stale ? "STALE" : (RULE_LABELS[rec.ruleId] ?? rec.ruleId.toUpperCase())}
+                  tag={rec.stale ? t("overview.staleTag") : ruleTag(t, rec.ruleId)}
                 />
               ))}
             </div>
             <div className="panel scan-panel">
               <div className="scan-icon"><Activity size={20} /></div>
-              <div className="panel-kicker">KEEP THINGS UP TO DATE</div>
-              <h2>Know your storage better.</h2>
-              <p>Run a fresh scan to update your file index and discover new insights. Folder scans are scoped to the folder you choose.</p>
+              <div className="panel-kicker">{t("overview.scanKicker")}</div>
+              <h2>{t("overview.scanTitle")}</h2>
+              <p>{t("overview.scanDesc")}</p>
               <button className="secondary-button full-button" onClick={onScan} disabled={scanning}>
-                <Play size={14} /> {scanning ? "Scanning…" : "Start a scan"}
+                <Play size={14} /> {scanning ? t("action.scanning") : t("action.startScan")}
               </button>
               <button className="secondary-button full-button spaced-button" onClick={onScanFolder} disabled={scanning}>
-                <FolderOpen size={14} /> Scan a folder…
+                <FolderOpen size={14} /> {t("action.scanFolder")}
               </button>
               <div className="last-scan">
                 <span className={latestScan ? "footer-dot" : "footer-dot offline"} />
-                {latestScan ? `Last scan ${formatRelativeAge(latestScan.startedAt)} · ${latestScan.volumeLabel}` : "No scan has completed yet"}
+                {latestScan ? t("overview.recentScan", { age: formatRelativeAge(latestScan.startedAt), label: latestScan.volumeLabel }) : t("overview.noScanCompleted")}
               </div>
             </div>
           </section>
@@ -793,6 +937,7 @@ function Overview(props: {
 }
 
 function ActivityChart({ samples }: { samples: Dashboard["samples"] }) {
+  const { t, tn, intl } = useI18n();
   const sorted = useMemo(
     () => [...samples].sort((left, right) => left.capturedAt - right.capturedAt).slice(-24),
     [samples]
@@ -801,11 +946,11 @@ function ActivityChart({ samples }: { samples: Dashboard["samples"] }) {
   if (sorted.length < 2) {
     return (
       <>
-        <div className="chart-summary"><strong>—</strong><span className="muted">Not enough samples yet</span></div>
+        <div className="chart-summary"><strong>—</strong><span className="muted">{t("chart.notEnough")}</span></div>
         <div className="chart-empty">
-          Capacity samples are recorded after each completed scan. Elora needs at least two samples to chart used space over time.
+          {t("chart.empty")}
         </div>
-        <div className="chart-footnote"><span className="chart-key" /> Used storage <span className="muted">· {sorted.length} sample{sorted.length === 1 ? "" : "s"}</span></div>
+        <div className="chart-footnote"><span className="chart-key" /> {t("chart.footnote")} <span className="muted">{t("chart.sampleCount", { samples: tn("count.samples", sorted.length) })}</span></div>
       </>
     );
   }
@@ -839,12 +984,12 @@ function ActivityChart({ samples }: { samples: Dashboard["samples"] }) {
         <strong>{delta >= 0 ? "+" : "−"}{formatBytes(Math.abs(delta))}</strong>
         <span className={delta >= 0 ? "trend-up" : "trend-down"}>
           {delta >= 0 ? <ArrowUpRight size={14} /> : <ArrowDownRight size={14} />}
-          {deltaPct === null ? `${sorted.length} samples` : `${Math.abs(deltaPct).toFixed(1)}% over ${sorted.length} samples`}
+          {deltaPct === null ? tn("count.samples", sorted.length) : t("chart.overSamples", { pct: formatDecimal(intl, Math.abs(deltaPct)), samples: tn("count.samples", sorted.length) })}
         </span>
       </div>
       <div className="chart">
         <div className="chart-y">{yTicks.map((tick, index) => <span key={index}>{formatBytes(tick)}</span>)}</div>
-        <svg viewBox="0 0 470 160" preserveAspectRatio="none" className="chart-svg" role="img" aria-label="Used storage over time">
+        <svg viewBox="0 0 470 160" preserveAspectRatio="none" className="chart-svg" role="img" aria-label={t("chart.aria")}>
           <defs>
             <linearGradient id="area" x1="0" x2="0" y1="0" y2="1">
               <stop offset="0%" stopColor="#d98a72" stopOpacity=".32" />
@@ -858,7 +1003,7 @@ function ActivityChart({ samples }: { samples: Dashboard["samples"] }) {
         </svg>
         <div className="chart-x">{xTicks.map((index) => <span key={index}>{formatDate(sorted[index].capturedAt)}</span>)}</div>
       </div>
-      <div className="chart-footnote"><span className="chart-key" /> Used storage <span className="muted">· {sorted.length} samples from completed scans</span></div>
+      <div className="chart-footnote"><span className="chart-key" /> {t("chart.footnote")} <span className="muted">{t("chart.samplesFromScans", { samples: tn("count.samples", sorted.length) })}</span></div>
     </>
   );
 }
@@ -910,20 +1055,21 @@ function DrivesPage(props: {
   onBrowse: () => void;
 }) {
   const { dashboard, scanning, onScanVolume, onScanAll, onBrowse } = props;
+  const { t, tn } = useI18n();
   const volumes = dashboard?.volumes ?? [];
   return (
     <div className="panel section-panel">
       <div className="section-intro">
         <div className="section-icon"><HardDrive size={20} /></div>
-        <div><h2>Connected storage</h2><p>Volumes known to Elora&apos;s index, with live capacity reported by the operating system.</p></div>
+        <div><h2>{t("drives.title")}</h2><p>{t("drives.desc")}</p></div>
         <div className="section-actions">
-          <button className="secondary-button" onClick={onBrowse} disabled={scanning}><FolderOpen size={14} /> Browse folders</button>
-          <button className="primary-button" onClick={onScanAll} disabled={scanning}><RefreshCw size={14} /> Scan default volume</button>
+          <button className="secondary-button" onClick={onBrowse} disabled={scanning}><FolderOpen size={14} /> {t("action.browseFolders")}</button>
+          <button className="primary-button" onClick={onScanAll} disabled={scanning}><RefreshCw size={14} /> {t("action.scanDefault")}</button>
         </div>
       </div>
 
       {volumes.length === 0 && (
-        <EmptyState icon={HardDrive} title="No indexed volumes" description="Volumes appear here after the registry refreshes. If you expected a drive, reconnect it and try again." />
+        <EmptyState icon={HardDrive} title={t("drives.empty.title")} description={t("drives.empty.desc")} />
       )}
 
       <div className="volume-list">
@@ -940,41 +1086,41 @@ function DrivesPage(props: {
                   <div>
                     <strong>{volume.label}</strong>
                     <span className="volume-sub">
-                      {volume.mountPoint ?? "No mount point"} · {volume.fileSystem || "Unknown FS"} · {volume.media.toUpperCase()}
+                      {volume.mountPoint ?? t("app.noMount")} · {volume.fileSystem || t("overview.unknownFs")} · {codeLabel(t, "media", volume.media, volume.media.toUpperCase())}
                     </span>
                   </div>
                 </div>
                 <div className="volume-tags">
-                  <span className={`pill ${volume.online ? "ok" : "warn"}`}>{volume.online ? "ONLINE" : "OFFLINE"}</span>
-                  {volume.readOnly && <span className="pill warn">READ-ONLY</span>}
-                  <span className="pill">GENERATION {volume.indexGeneration}</span>
+                  <span className={`pill ${volume.online ? "ok" : "warn"}`}>{volume.online ? t("drives.pill.online") : t("drives.pill.offline")}</span>
+                  {volume.readOnly && <span className="pill warn">{t("drives.pill.readOnly")}</span>}
+                  <span className="pill">{t("drives.pill.generation", { n: volume.indexGeneration })}</span>
                 </div>
               </div>
 
               <div className="volume-body">
                 <div className="volume-capacity">
                   <div className="meta-grid">
-                    <div><span>Total</span><strong>{formatBytes(total)}</strong></div>
-                    <div><span>Used</span><strong>{formatBytes(volume.usedBytes)}</strong></div>
-                    <div><span>Available</span><strong>{formatBytes(volume.availableBytes)}</strong></div>
-                    <div><span>Indexed</span><strong>{formatBytes(volume.indexedBytes)} · {formatNumber(volume.filesIndexed)} files</strong></div>
+                    <div><span>{t("drives.meta.total")}</span><strong>{formatBytes(total)}</strong></div>
+                    <div><span>{t("drives.meta.used")}</span><strong>{formatBytes(volume.usedBytes)}</strong></div>
+                    <div><span>{t("drives.meta.available")}</span><strong>{formatBytes(volume.availableBytes)}</strong></div>
+                    <div><span>{t("drives.meta.indexed")}</span><strong>{formatBytes(volume.indexedBytes)} · {tn("count.files", volume.filesIndexed)}</strong></div>
                   </div>
                   <div className="progress-track"><span style={{ width: `${usedPct ?? 0}%` }} /></div>
                   <div className="volume-meta">
-                    <span>{usedPct === null ? "Capacity not reported by the OS" : `${usedPct}% used`}</span>
-                    <span>Last scan: {volume.lastScannedAt ? formatDateTime(volume.lastScannedAt) : "never"}</span>
+                    <span>{usedPct === null ? t("metric.capacityNotReported") : t("drives.usedPct", { pct: usedPct })}</span>
+                    <span>{t("drives.lastScan", { value: volume.lastScannedAt ? formatDateTime(volume.lastScannedAt) : t("drives.never") })}</span>
                   </div>
                 </div>
 
                 <div className="volume-roots">
-                  <div className="mini-label">SCAN ROOTS</div>
-                  {volume.roots.length === 0 && <span className="muted-note">No roots indexed yet. Run a scan to create one.</span>}
+                  <div className="mini-label">{t("drives.scanRoots")}</div>
+                  {volume.roots.length === 0 && <span className="muted-note">{t("drives.noRoots")}</span>}
                   {volume.roots.map((root) => (
                     <div className="root-row" key={root.id}>
                       <Folder size={14} />
                       <div>
-                        <strong>{root.scope === "" ? "Whole volume" : root.scope}</strong>
-                        <small>{formatNumber(root.files)} files · {formatNumber(root.dirs)} folders · {formatBytes(root.bytes)}</small>
+                        <strong>{root.scope === "" ? t("history.wholeVolume") : root.scope}</strong>
+                        <small>{t("drives.rootCounts", { files: tn("count.files", root.files), folders: tn("count.folders", root.dirs), size: formatBytes(root.bytes) })}</small>
                       </div>
                     </div>
                   ))}
@@ -982,13 +1128,13 @@ function DrivesPage(props: {
               </div>
 
               <div className="volume-actions">
-                <span className="muted-note">Confidence: {volume.confidence} · Policy: {volume.scanPolicy}</span>
+                <span className="muted-note">{t("drives.confidencePolicy", { confidence: codeLabel(t, "confidence", volume.confidence, volume.confidence), policy: codeLabel(t, "policy", volume.scanPolicy, volume.scanPolicy) })}</span>
                 <button
                   className="secondary-button"
                   disabled={scanning || !volume.mountPoint || !isTauri()}
                   onClick={() => volume.mountPoint && onScanVolume(volume.mountPoint)}
                 >
-                  <RefreshCw size={13} /> Scan this volume
+                  <RefreshCw size={13} /> {t("action.scanThisVolume")}
                 </button>
               </div>
             </div>
@@ -1013,6 +1159,7 @@ function AnalysisControls(props: {
   onCancel: () => void;
 }) {
   const { includeDuplicates, setIncludeDuplicates, running, scanning, progress, onRun, onCancel } = props;
+  const { t } = useI18n();
   return (
     <div className="analysis-controls">
       <label className="toggle-row">
@@ -1023,20 +1170,20 @@ function AnalysisControls(props: {
           onChange={(event) => setIncludeDuplicates(event.target.checked)}
         />
         <span>
-          Include duplicate detection
-          <small>Reads indexed file contents to group identical copies (BLAKE3). Slower on large indexes.</small>
+          {t("analysis.includeDuplicates")}
+          <small>{t("analysis.includeDuplicatesHint")}</small>
         </span>
       </label>
       <div className="control-buttons">
         {running ? (
-          <button className="secondary-button" onClick={onCancel}><X size={14} /> Cancel analysis</button>
+          <button className="secondary-button" onClick={onCancel}><X size={14} /> {t("action.cancelAnalysis")}</button>
         ) : (
           <button className="primary-button" onClick={() => onRun(includeDuplicates)} disabled={scanning || !isTauri()}>
-            <Sparkles size={14} /> {scanning ? "Wait for scan…" : "Run analysis"}
+            <Sparkles size={14} /> {scanning ? t("action.waitForScan") : t("action.runAnalysis")}
           </button>
         )}
       </div>
-      {running && progress && <div className="progress-detail">Current step: {describeAnalysisProgress(progress)}</div>}
+      {running && progress && <div className="progress-detail">{t("progress.currentStep", { detail: describeAnalysisProgress(t, progress) })}</div>}
     </div>
   );
 }
@@ -1052,11 +1199,12 @@ function AnalysisPage(props: {
   onCancel: () => void;
 }) {
   const { analysis, includeDuplicates, setIncludeDuplicates, running, scanning, progress, onRun, onCancel } = props;
+  const { t, tn } = useI18n();
   return (
     <div className="panel section-panel">
       <div className="section-intro">
         <div className="section-icon"><BarChart3 size={20} /></div>
-        <div><h2>Storage breakdown</h2><p>Statistics, growth and forecasts computed from Elora&apos;s index. Nothing on disk is changed by analysis.</p></div>
+        <div><h2>{t("analysis.title")}</h2><p>{t("analysis.desc")}</p></div>
       </div>
       <AnalysisControls
         includeDuplicates={includeDuplicates}
@@ -1069,19 +1217,19 @@ function AnalysisPage(props: {
       />
 
       {!analysis && (
-        <EmptyState icon={BarChart3} title="No analysis yet" description="Run analysis after at least one scan. Elora will compute totals, categories, outliers, growth and recommendations from the index." />
+        <EmptyState icon={BarChart3} title={t("analysis.empty.title")} description={t("analysis.empty.desc")} />
       )}
 
       {analysis && (
         <>
           <div className="analysis-meta">
-            <span>Generated {formatDateTime(analysis.generatedAt)}</span>
+            <span>{t("analysis.generated", { date: formatDateTime(analysis.generatedAt) })}</span>
             <span>·</span>
-            <span>{analysis.recommendationCount} {analysis.recommendationCount === 1 ? "recommendation" : "recommendations"}</span>
+            <span>{tn("count.recs", analysis.recommendationCount)}</span>
             <span>·</span>
-            <span>{analysis.recommendationCount === 0 ? "No recommendations to review" : "Recommendations available for review"}</span>
+            <span>{analysis.recommendationCount === 0 ? t("analysis.noRecs") : t("analysis.recsAvailable")}</span>
             <span>·</span>
-            <span>{analysis.includeDuplicates ? "Duplicate detection included" : "Duplicate detection not included"}</span>
+            <span>{analysis.includeDuplicates ? t("analysis.duplicatesIncluded") : t("analysis.duplicatesExcluded")}</span>
           </div>
           {analysis.volumes.map((volume) => <VolumeAnalysisCard key={volume.volume.id} volume={volume} />)}
         </>
@@ -1091,6 +1239,7 @@ function AnalysisPage(props: {
 }
 
 function VolumeAnalysisCard({ volume }: { volume: VolumeAnalysisView }) {
+  const { t, tn, intl } = useI18n();
   const analysisVolume = volume;
   const totalCategoryBytes = analysisVolume.categories.reduce((sum, category) => sum + category.bytes, 0);
   return (
@@ -1099,52 +1248,58 @@ function VolumeAnalysisCard({ volume }: { volume: VolumeAnalysisView }) {
         <div>
           <strong>{analysisVolume.volume.label}</strong>
           <span className="volume-sub">
-            {analysisVolume.volume.mountPoint ?? "No mount point"} · {formatNumber(analysisVolume.volume.filesIndexed)} indexed files
+            {analysisVolume.volume.mountPoint ?? t("app.noMount")} · {t("analysis.indexedCount", { files: tn("count.files", analysisVolume.volume.filesIndexed) })}
           </span>
         </div>
         <div className="volume-tags">
-          {analysisVolume.freshness.stale && <span className="pill warn">STALE · {formatRelativeAge(analysisVolume.freshness.lastScannedAt)}</span>}
+          {analysisVolume.freshness.stale && <span className="pill warn">{t("analysis.stalePill", { age: formatRelativeAge(analysisVolume.freshness.lastScannedAt) })}</span>}
           {!analysisVolume.freshness.stale && analysisVolume.freshness.lastScannedAt && (
-            <span className="pill ok">SCANNED {formatRelativeAge(analysisVolume.freshness.lastScannedAt).toUpperCase()}</span>
+            <span className="pill ok">{t("analysis.scannedPill", { age: formatRelativeAge(analysisVolume.freshness.lastScannedAt).toUpperCase() })}</span>
           )}
-          {!analysisVolume.analyzed && <span className="pill warn">SKIPPED</span>}
+          {!analysisVolume.analyzed && <span className="pill warn">{t("analysis.skippedPill")}</span>}
         </div>
       </div>
 
       {!analysisVolume.analyzed && (
         <div className="info-box">
           <AlertTriangle size={15} />
-          {humanizeCode(analysisVolume.skipReason ?? "", SKIP_REASON_LABELS) || "This volume was skipped."}. Elora only analyzes online, writable volumes.
+          {t("analysis.skippedNote", {
+            reason: analysisVolume.skipReason
+              ? codeLabel(t, "skip", analysisVolume.skipReason)
+              : t("analysis.skippedFallback").replace(/\.$/, "")
+          })}
         </div>
       )}
 
       {analysisVolume.analyzed && analysisVolume.totals && (
         <>
           <div className="stat-grid">
-            <div><span>Indexed size</span><strong>{formatBytes(analysisVolume.totals.bytes)}</strong></div>
-            <div><span>Files</span><strong>{formatNumber(analysisVolume.totals.fileCount)}</strong></div>
-            <div><span>Folders</span><strong>{formatNumber(analysisVolume.totals.dirCount)}</strong></div>
+            <div><span>{t("analysis.indexedSize")}</span><strong>{formatBytes(analysisVolume.totals.bytes)}</strong></div>
+            <div><span>{t("analysis.files")}</span><strong>{formatNumber(analysisVolume.totals.fileCount)}</strong></div>
+            <div><span>{t("analysis.folders")}</span><strong>{formatNumber(analysisVolume.totals.dirCount)}</strong></div>
             <div>
-              <span>Growth</span>
+              <span>{t("analysis.growth")}</span>
               <strong>
                 {analysisVolume.growth?.bytesPerDay === null || analysisVolume.growth === null
-                  ? "Not enough history"
-                  : `${formatBytes(Math.abs(analysisVolume.growth.bytesPerDay))}/day ${analysisVolume.growth.bytesPerDay >= 0 ? "up" : "down"}`}
+                  ? t("analysis.notEnoughHistory")
+                  : t(analysisVolume.growth.bytesPerDay >= 0 ? "analysis.growthUp" : "analysis.growthDown", {
+                      bytes: formatBytes(Math.abs(analysisVolume.growth.bytesPerDay))
+                    })}
               </strong>
             </div>
           </div>
 
           <div className="analysis-columns">
             <div>
-              <div className="mini-label">CATEGORIES</div>
-              {analysisVolume.categories.length === 0 && <span className="muted-note">No indexed files in this volume yet.</span>}
+              <div className="mini-label">{t("analysis.categories")}</div>
+              {analysisVolume.categories.length === 0 && <span className="muted-note">{t("analysis.noFiles")}</span>}
               {analysisVolume.categories.map((category, index) => {
                 const pct = totalCategoryBytes > 0 ? Math.round((category.bytes / totalCategoryBytes) * 100) : 0;
                 return (
                   <div className="bar-row" key={category.key}>
                     <div className="bar-head">
-                      <span><i style={{ background: CATEGORY_COLORS[index % CATEGORY_COLORS.length] }} />{category.name}</span>
-                      <strong>{formatBytes(category.bytes)} · {formatNumber(category.fileCount)} files · {pct}%</strong>
+                      <span><i style={{ background: CATEGORY_COLORS[index % CATEGORY_COLORS.length] }} />{categoryLabel(t, category.key, category.name)}</span>
+                      <strong>{t("analysis.categoryRow", { size: formatBytes(category.bytes), files: tn("count.files", category.fileCount), pct })}</strong>
                     </div>
                     <div className="bar-track"><span style={{ width: `${pct}%`, background: CATEGORY_COLORS[index % CATEGORY_COLORS.length] }} /></div>
                   </div>
@@ -1152,8 +1307,8 @@ function VolumeAnalysisCard({ volume }: { volume: VolumeAnalysisView }) {
               })}
             </div>
             <div className="analysis-side">
-              <div className="mini-label">LARGEST FOLDERS</div>
-              {analysisVolume.largestDirectories.length === 0 && <span className="muted-note">No folder data available.</span>}
+              <div className="mini-label">{t("analysis.largestFolders")}</div>
+              {analysisVolume.largestDirectories.length === 0 && <span className="muted-note">{t("analysis.noFolderData")}</span>}
               {analysisVolume.largestDirectories.slice(0, 6).map((dir) => (
                 <div className="kv-row" key={dir.path}>
                   <span className="ellipsis" title={dir.path}>{dir.path}</span>
@@ -1161,15 +1316,15 @@ function VolumeAnalysisCard({ volume }: { volume: VolumeAnalysisView }) {
                 </div>
               ))}
 
-              <div className="mini-label spaced-label">FORECAST</div>
+              <div className="mini-label spaced-label">{t("analysis.forecast")}</div>
               <ForecastLine volume={analysisVolume} />
 
-              <div className="mini-label spaced-label">OUTLIERS</div>
-              {analysisVolume.outliers.length === 0 && <span className="muted-note">No statistical outliers with the current thresholds.</span>}
+              <div className="mini-label spaced-label">{t("analysis.outliers")}</div>
+              {analysisVolume.outliers.length === 0 && <span className="muted-note">{t("analysis.noOutliers")}</span>}
               {analysisVolume.outliers.slice(0, 5).map((outlier, index) => (
                 <div className="kv-row" key={`${outlier.path}-${index}`}>
-                  <span className="ellipsis" title={outlier.path}>{outlier.kind === "directory" ? "Folder" : "File"} · {outlier.path}</span>
-                  <strong>{formatBytes(outlier.bytes)} · Score {outlier.robustScore.toFixed(1)}</strong>
+                  <span className="ellipsis" title={outlier.path}>{outlier.kind === "directory" ? t("analysis.outlierFolder") : t("analysis.outlierFile")} · {outlier.path}</span>
+                  <strong>{t("analysis.outlierScore", { size: formatBytes(outlier.bytes), score: formatDecimal(intl, outlier.robustScore) })}</strong>
                 </div>
               ))}
             </div>
@@ -1181,25 +1336,30 @@ function VolumeAnalysisCard({ volume }: { volume: VolumeAnalysisView }) {
 }
 
 function ForecastLine({ volume }: { volume: VolumeAnalysisView }) {
+  const { t } = useI18n();
   const forecast = volume.forecast;
-  if (!forecast) return <span className="muted-note">No forecast available.</span>;
+  if (!forecast) return <span className="muted-note">{t("forecast.unavailable")}</span>;
   let text: string;
   switch (forecast.state) {
     case "full_now":
-      text = "Volume reports no free space right now.";
+      text = t("forecast.fullNow");
       break;
     case "not_filling":
-      text = "Usage is not growing, so no full date is projected.";
+      text = t("forecast.notFilling");
       break;
     case "filling":
-      text = `Projected full in ${formatDuration(forecast.daysToFull)}${forecast.forecastAt ? ` (${formatDate(forecast.forecastAt)})` : ""} · confidence ${Math.round(forecast.confidence * 100)}%`;
+      text = t("forecast.filling", {
+        duration: formatDuration(forecast.daysToFull === null ? null : forecast.daysToFull * 86400),
+        at: forecast.forecastAt ? t("forecast.at", { date: formatDate(forecast.forecastAt) }) : "",
+        pct: Math.round(forecast.confidence * 100)
+      });
       break;
     default:
-      text = "Forecast unavailable: not enough completed-scan or capacity-sample history yet.";
+      text = t("forecast.unknown");
   }
   return (
     <span className="muted-note forecast-note">
-      {text}{forecast.partial ? " · partial history" : ""}{forecast.stale ? " · stale" : ""}
+      {text}{forecast.partial ? t("forecast.partial") : ""}{forecast.stale ? t("forecast.stale") : ""}
     </span>
   );
 }
@@ -1227,15 +1387,16 @@ function RecommendationsPage(props: {
     [analysis]
   );
   const selectedCount = Object.keys(selected).length;
+  const { t } = useI18n();
 
   return (
     <div className="panel section-panel">
       <div className="section-intro">
         <div className="section-icon"><Sparkles size={20} /></div>
-        <div><h2>Suggestions for you</h2><p>These are review suggestions, not automatic actions. Only single-file recommendations and duplicate copies can be selected for cleanup.</p></div>
+        <div><h2>{t("recs.title")}</h2><p>{t("recs.desc")}</p></div>
         {selectedCount > 0 && (
           <div className="section-actions">
-            <button className="primary-button" onClick={onOpenCleanup}><ShieldCheck size={14} /> Review cleanup ({selectedCount})</button>
+            <button className="primary-button" onClick={onOpenCleanup}><ShieldCheck size={14} /> {t("action.reviewCleanupCount", { count: selectedCount })}</button>
           </div>
         )}
       </div>
@@ -1251,10 +1412,10 @@ function RecommendationsPage(props: {
       />
 
       {!analysis && (
-        <EmptyState icon={Sparkles} title="No recommendations yet" description="Run analysis to evaluate large files, old large files, duplicate groups and large folders against Elora's thresholds." />
+        <EmptyState icon={Sparkles} title={t("recs.empty.title")} description={t("recs.empty.desc")} />
       )}
       {analysis && recommendations.length === 0 && (
-        <EmptyState icon={CheckCircle2} title="Nothing to flag right now" description="The current analysis produced no recommendations. Large folders and duplicate groups (when enabled) are reviewed in the Cleanup page." />
+        <EmptyState icon={CheckCircle2} title={t("recs.nothing.title")} description={t("recs.nothing.desc")} />
       )}
       {recommendations.length > 0 && (
         <div className="rec-list">
@@ -1272,20 +1433,20 @@ function RecommendationsPage(props: {
   );
 }
 
-function evidenceText(evidence: EvidenceView[]): string {
+function evidenceText(t: TFn, tn: TnFn, evidence: EvidenceView[]): string {
   const parts: string[] = [];
   for (const item of evidence) {
     switch (item.kind) {
       case "size_bytes": parts.push(formatBytes(item.bytes)); break;
-      case "category": parts.push(item.category); break;
-      case "modified_at": parts.push(`modified ${formatDate(item.seconds)}`); break;
-      case "age_secs": parts.push(`${formatDuration(item.seconds)} old`); break;
-      case "scan_age_secs": parts.push(`scan age ${formatDuration(item.seconds)}`); break;
-      case "hash": parts.push(`hash ${item.hash.slice(0, 10)}…`); break;
-      case "copy_count": parts.push(`${item.count} copies`); break;
-      case "aliases": parts.push(`${item.count} aliases`); break;
-      case "file_count": parts.push(`${formatNumber(item.count)} files`); break;
-      case "keeper": parts.push(`keeper ${basename(item.path)}`); break;
+      case "category": parts.push(categoryNameLabel(t, item.category)); break;
+      case "modified_at": parts.push(t("evidence.modified", { date: formatDate(item.seconds) })); break;
+      case "age_secs": parts.push(t("evidence.age", { duration: formatDuration(item.seconds) })); break;
+      case "scan_age_secs": parts.push(t("evidence.scanAge", { duration: formatDuration(item.seconds) })); break;
+      case "hash": parts.push(t("evidence.hash", { hash: item.hash.slice(0, 10) })); break;
+      case "copy_count": parts.push(tn("count.copies", item.count)); break;
+      case "aliases": parts.push(tn("count.aliases", item.count)); break;
+      case "file_count": parts.push(tn("count.files", item.count)); break;
+      case "keeper": parts.push(t("evidence.keeper", { name: basename(item.path) })); break;
     }
     if (parts.length >= 4) break;
   }
@@ -1293,33 +1454,35 @@ function evidenceText(evidence: EvidenceView[]): string {
 }
 
 function RecommendationRow({ rec, checked, onToggle }: { rec: RecommendationView; checked: boolean; onToggle: () => void }) {
+  const { t, tn } = useI18n();
+  const title = ruleTitle(t, rec.ruleId, rec.title);
   return (
     <div className={`rec-row ${checked ? "selected" : ""}`}>
       <div className="rec-check-wrap">
         {rec.selectable ? (
-          <input type="checkbox" className="rec-check" checked={checked} onChange={onToggle} aria-label={`Select ${rec.title}`} />
+          <input type="checkbox" className="rec-check" checked={checked} onChange={onToggle} aria-label={t("recs.selectAria", { title })} />
         ) : (
-          <span className="review-only-tag">REVIEW ONLY</span>
+          <span className="review-only-tag">{t("recs.reviewOnly")}</span>
         )}
       </div>
       <div className="rec-main">
         <div className="rec-title">
-          <strong>{rec.title}</strong>
-          <span className="rule-tag">{RULE_LABELS[rec.ruleId] ?? rec.ruleId.toUpperCase()}</span>
-          {rec.stale && <span className="pill warn">STALE SCAN</span>}
+          <strong>{title}</strong>
+          <span className="rule-tag">{ruleTag(t, rec.ruleId)}</span>
+          {rec.stale && <span className="pill warn">{t("recs.staleScan")}</span>}
         </div>
         <div className="path-text" title={rec.path}>{rec.path}</div>
         {rec.relatedPaths.length > 0 && (
-          <div className="muted-note">Related: {rec.relatedPaths.slice(0, 3).join(", ")}{rec.relatedPaths.length > 3 ? ` +${rec.relatedPaths.length - 3} more` : ""}</div>
+          <div className="muted-note">{t("recs.related", { paths: rec.relatedPaths.slice(0, 3).join(", ") })}{rec.relatedPaths.length > 3 ? t("recs.relatedMore", { count: rec.relatedPaths.length - 3 }) : ""}</div>
         )}
         <div className="rec-evidence">
-          {evidenceText(rec.evidence)} · confidence {Math.round(rec.confidence * 100)}% · risk {Math.round(rec.risk * 100)}%
+          {evidenceText(t, tn, rec.evidence)}{t("recs.evidenceMeta", { confidence: Math.round(rec.confidence * 100), risk: Math.round(rec.risk * 100) })}
         </div>
-        {rec.note && <div className="rec-note">{rec.note}</div>}
+        {rec.note && <div className="rec-note">{backendText(t, rec.note)}</div>}
       </div>
       <div className="rec-size">
         <strong>{formatBytes(rec.reclaimableBytes)}</strong>
-        <span>reclaimable</span>
+        <span>{t("recs.reclaimable")}</span>
       </div>
     </div>
   );
@@ -1330,26 +1493,27 @@ function RecommendationRow({ rec, checked, onToggle }: { rec: RecommendationView
 // ---------------------------------------------------------------------------
 
 function HistoryPage({ history }: { history: HistoryEntry[] }) {
+  const { t, tn } = useI18n();
   return (
     <div className="panel section-panel">
       <div className="section-intro">
         <div className="section-icon"><History size={20} /></div>
-        <div><h2>Recent activity</h2><p>A local history of completed scans stored in Elora&apos;s index.</p></div>
+        <div><h2>{t("history.title")}</h2><p>{t("history.desc")}</p></div>
       </div>
       {history.length === 0 && (
-        <EmptyState icon={Clock3} title="No scans recorded yet" description="Completed scans appear here with the indexed file count, size and root scope." />
+        <EmptyState icon={Clock3} title={t("history.empty.title")} description={t("history.empty.desc")} />
       )}
       {history.map((entry) => (
         <div className="section-row" key={entry.id}>
           <div className="section-row-icon"><Clock3 size={17} /></div>
           <div className="row-main">
-            <strong>{entry.volumeLabel} · {entry.rootScope === "" ? "Whole volume" : entry.rootScope}</strong>
+            <strong>{entry.volumeLabel} · {entry.rootScope === "" ? t("history.wholeVolume") : entry.rootScope}</strong>
             <small>
-              {formatDateTime(entry.startedAt)} · {formatNumber(entry.fileCount)} files · {formatBytes(entry.bytes)}
-              {entry.skippedDirs > 0 ? ` · ${entry.skippedDirs} folders skipped` : ""}
+              {t("history.rowMeta", { date: formatDateTime(entry.startedAt), files: tn("count.files", entry.fileCount), size: formatBytes(entry.bytes) })}
+              {entry.skippedDirs > 0 ? t("history.skipped", { folders: tn("count.folders", entry.skippedDirs) }) : ""}
             </small>
           </div>
-          <span className="row-status">{entry.status.toUpperCase()}</span>
+          <span className="row-status">{codeLabel(t, "status", entry.status, entry.status.toUpperCase())}</span>
         </div>
       ))}
     </div>
@@ -1383,6 +1547,7 @@ function CleanupPage(props: {
     onToggleDuplicateCopy, onOpenCleanup, includeDuplicates, setIncludeDuplicates, running, scanning,
     progress, onRun, onCancel
   } = props;
+  const { t, tn } = useI18n();
 
   const groups = useMemo(
     () => (analysis ? analysis.volumes.flatMap((volume) => volume.duplicateGroups) : []),
@@ -1397,11 +1562,11 @@ function CleanupPage(props: {
     <div className="panel section-panel">
       <div className="section-intro">
         <div className="section-icon"><Trash2 size={20} /></div>
-        <div><h2>Review cleanup candidates</h2><p>Nothing is removed without your explicit confirmation. Each run is re-verified live, audited, and fails closed.</p></div>
+        <div><h2>{t("cleanup.title")}</h2><p>{t("cleanup.desc")}</p></div>
         {selectionEntries.length > 0 && (
           <div className="section-actions">
             <button className="primary-button" onClick={onOpenCleanup}>
-              <ShieldCheck size={14} /> Review cleanup ({selectionEntries.length} · {formatBytes(selectedBytes)})
+              <ShieldCheck size={14} /> {t("action.reviewCleanupCountSize", { count: selectionEntries.length, size: formatBytes(selectedBytes) })}
             </button>
           </div>
         )}
@@ -1414,8 +1579,8 @@ function CleanupPage(props: {
         <div className={backend.removalSupported ? "info-box" : "warning-box"}>
           {backend.removalSupported ? <ShieldCheck size={15} /> : <AlertTriangle size={15} />}
           <div>
-            <strong>Cleanup backend: {backend.name} ({backend.platform})</strong>
-            <div>{backend.note}</div>
+            <strong>{t("cleanup.backendTitle", { name: backend.name, platform: backend.platform })}</strong>
+            <div>{backendNoteText(t, backend)}</div>
           </div>
         </div>
       )}
@@ -1431,23 +1596,23 @@ function CleanupPage(props: {
       />
 
       {!analysis && (
-        <EmptyState icon={Trash2} title="Run analysis first" description="Cleanup selections come from the latest analysis. Run analysis to compute recommendations and duplicate groups." />
+        <EmptyState icon={Trash2} title={t("cleanup.empty.title")} description={t("cleanup.empty.desc")} />
       )}
 
       {analysis && selectionEntries.length > 0 && (
         <div className="selected-summary">
           <div>
-            <strong>{selectionEntries.length} selected · {formatBytes(selectedBytes)}</strong>
-            <span className="muted-note">Selecting items never removes anything. Cleanup requires a preview followed by explicit confirmation in the review dialog.</span>
+            <strong>{t("cleanup.selectedSummary", { items: tn("count.items", selectionEntries.length), size: formatBytes(selectedBytes) })}</strong>
+            <span className="muted-note">{t("cleanup.selectedNote")}</span>
           </div>
-          <button className="primary-button" onClick={onOpenCleanup}><ShieldCheck size={14} /> Review cleanup</button>
+          <button className="primary-button" onClick={onOpenCleanup}><ShieldCheck size={14} /> {t("action.reviewCleanup")}</button>
         </div>
       )}
 
       {analysis && (
         <>
-          <div className="mini-label spaced-label">RECOMMENDATIONS</div>
-          {recommendations.length === 0 && <span className="muted-note">No recommendations in the current analysis.</span>}
+          <div className="mini-label spaced-label">{t("metric.recommendations")}</div>
+          {recommendations.length === 0 && <span className="muted-note">{t("cleanup.noRecs")}</span>}
           <div className="rec-list">
             {recommendations.map((rec) => (
               <RecommendationRow
@@ -1459,15 +1624,15 @@ function CleanupPage(props: {
             ))}
           </div>
 
-          <div className="mini-label spaced-label">DUPLICATE GROUPS</div>
+          <div className="mini-label spaced-label">{t("cleanup.duplicatesTitle")}</div>
           {!analysis.includeDuplicates && (
             <div className="info-box">
               <AlertTriangle size={15} />
-              The latest analysis did not include duplicate detection. Enable it above and run analysis to list duplicate groups.
+              {t("cleanup.duplicatesExcluded")}
             </div>
           )}
           {analysis.includeDuplicates && groups.length === 0 && (
-            <span className="muted-note">No duplicate groups were found with the current thresholds.</span>
+            <span className="muted-note">{t("cleanup.noDuplicates")}</span>
           )}
           <div className="dup-list">
             {groups.map((group) => (
@@ -1491,18 +1656,23 @@ function DuplicateGroupCard(props: {
   onToggle: (copyPath: string) => void;
 }) {
   const { group, selected, onToggle } = props;
+  const { t, tn } = useI18n();
   return (
     <div className="dup-group">
       <div className="dup-head">
         <div>
-          <strong>{formatBytes(group.size)} per copy · {group.copies.length} copies</strong>
+          <strong>{t("dup.perCopy", { size: formatBytes(group.size), copies: tn("count.copies", group.copies.length) })}</strong>
           <span className="muted-note">
-            Hash {group.hash.slice(0, 16)}… · {group.rootScope === "" ? "whole volume scan" : `scope ${group.rootScope}`} · up to {formatBytes(group.reclaimableBytes)} reclaimable
+            {t("dup.hashLine", {
+              hash: group.hash.slice(0, 16),
+              scope: group.rootScope === "" ? t("dup.wholeVolumeScan") : t("dup.scope", { scope: group.rootScope }),
+              size: formatBytes(group.reclaimableBytes)
+            })}
           </span>
         </div>
-        <span className="rule-tag">DUPLICATE GROUP</span>
+        <span className="rule-tag">{t("dup.groupTag")}</span>
       </div>
-      {group.note && <div className="rec-note">{group.note}</div>}
+      {group.note && <div className="rec-note">{backendText(t, group.note)}</div>}
       {group.copies.map((copy) => {
         const key = duplicateKey(group.volumeId, group.hash, copy.path);
         const isKeeper = copy.action === "keeper";
@@ -1515,23 +1685,23 @@ function DuplicateGroupCard(props: {
                   className="rec-check"
                   checked={Boolean(selected[key])}
                   onChange={() => onToggle(copy.path)}
-                  aria-label={`Select duplicate copy ${copy.path}`}
+                  aria-label={t("dup.selectAria", { path: copy.path })}
                 />
               ) : (
-                <span className={isKeeper ? "keeper-tag" : "review-only-tag"}>{isKeeper ? "KEEP" : "LOCKED"}</span>
+                <span className={isKeeper ? "keeper-tag" : "review-only-tag"}>{isKeeper ? t("dup.keep") : t("dup.locked")}</span>
               )}
             </div>
             <div className="rec-main">
               <div className="path-text" title={copy.path}>{copy.path}</div>
               <div className="muted-note">
-                {copy.modified ? `Modified ${formatDate(copy.modified)}` : "Modification time unavailable"}
-                {copy.alsoLinked.length > 0 ? ` · ${copy.alsoLinked.length} hard-link alias${copy.alsoLinked.length === 1 ? "" : "es"} removed together` : ""}
-                {copy.reason ? ` · ${copy.reason}` : ""}
+                {copy.modified ? t("dup.modified", { date: formatDate(copy.modified) }) : t("dup.modifiedUnknown")}
+                {copy.alsoLinked.length > 0 ? t("dup.aliasesRemoved", { aliases: tn("count.aliases", copy.alsoLinked.length) }) : ""}
+                {copy.reason ? t("dup.reasonSuffix", { reason: duplicateReasonText(t, copy.reason) }) : ""}
               </div>
             </div>
             <div className="rec-size">
               <strong>{formatBytes(copy.size)}</strong>
-              <span>{isKeeper ? "keeper" : copy.action.replace("_", " ")}</span>
+              <span>{isKeeper ? t("dup.action.keeper") : codeLabel(t, "dup.action", copy.action, copy.action.replace("_", " "))}</span>
             </div>
           </div>
         );
@@ -1545,6 +1715,7 @@ function DuplicateGroupCard(props: {
 // ---------------------------------------------------------------------------
 
 function FolderBrowserModal({ onClose, onChoose }: { onClose: () => void; onChoose: (path: string) => void }) {
+  const { t } = useI18n();
   const [browse, setBrowse] = useState<BrowseView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -1573,8 +1744,8 @@ function FolderBrowserModal({ onClose, onChoose }: { onClose: () => void; onChoo
       <div className="modal wide" onClick={(event) => event.stopPropagation()}>
         <button className="modal-close" onClick={onClose}><X size={18} /></button>
         <div className="modal-icon"><FolderOpen size={22} /></div>
-        <h2>Choose a folder to scan</h2>
-        <p>The scan is limited to the folder you pick and everything below it. Only folders on a connected volume known to Elora can be scanned.</p>
+        <h2>{t("browse.title")}</h2>
+        <p>{t("browse.desc")}</p>
 
         <div className="browse-toolbar">
           <button
@@ -1582,19 +1753,19 @@ function FolderBrowserModal({ onClose, onChoose }: { onClose: () => void; onChoo
             onClick={() => void load(browse && browse.path !== "" ? (browse.parent ?? undefined) : undefined)}
             disabled={loading}
           >
-            <ArrowLeft size={14} /> Up
+            <ArrowLeft size={14} /> {t("action.up")}
           </button>
           <div className="browse-path" title={browse?.path ?? ""}>
-            {!browse ? "Loading…" : browse.path === "" ? "Connected volumes" : browse.path}
+            {!browse ? t("app.loading") : browse.path === "" ? t("browse.connectedVolumes") : browse.path}
           </div>
         </div>
 
         {error && <div className="error-box"><AlertTriangle size={15} /><div>{error}</div></div>}
 
         <div className="browse-list">
-          {loading && <div className="muted-note browse-empty">Reading folder…</div>}
+          {loading && <div className="muted-note browse-empty">{t("browse.reading")}</div>}
           {!loading && browse && browse.entries.length === 0 && (
-            <div className="muted-note browse-empty">This folder is empty or cannot be listed.</div>
+            <div className="muted-note browse-empty">{t("browse.empty")}</div>
           )}
           {!loading && browse && browse.entries.map((entry) => (
             <button
@@ -1614,15 +1785,15 @@ function FolderBrowserModal({ onClose, onChoose }: { onClose: () => void; onChoo
         <div className="browse-foot">
           {browse && browse.path !== "" && (
             browse.volumeId === null
-              ? <span className="warning-text">This folder is not on a connected volume known to Elora, so it cannot be scanned.</span>
-              : <span className="muted-note">Scan scope: {browse.relativeScope === "" ? "whole volume" : browse.relativeScope}</span>
+              ? <span className="warning-text">{t("browse.notOnVolume")}</span>
+              : <span className="muted-note">{t("browse.scanScope", { scope: browse.relativeScope ? browse.relativeScope : t("browse.wholeVolume") })}</span>
           )}
         </div>
 
         <div className="modal-actions">
-          <button className="secondary-button" onClick={onClose}>Cancel</button>
+          <button className="secondary-button" onClick={onClose}>{t("action.cancel")}</button>
           <button className="primary-button" disabled={!canScan || loading} onClick={() => browse && onChoose(browse.path)}>
-            <Play size={14} /> Scan this folder
+            <Play size={14} /> {t("action.scanFolderConfirm")}
           </button>
         </div>
       </div>
@@ -1643,6 +1814,7 @@ function CleanupDialog(props: {
   onExecuted: (result: CleanupResult) => void;
 }) {
   const { entries, backend, onClose, onExecuted } = props;
+  const { t, tn } = useI18n();
   const volumeIds = useMemo(() => Array.from(new Set(entries.map((entry) => entry.volumeId))), [entries]);
   const [activeVolumeId, setActiveVolumeId] = useState<number | null>(volumeIds[0] ?? null);
   const [mode, setMode] = useState<"recycle_bin" | "permanent_delete">("recycle_bin");
@@ -1717,16 +1889,16 @@ function CleanupDialog(props: {
       <div className="modal wide cleanup-modal" onClick={(event) => event.stopPropagation()}>
         <button className="modal-close" onClick={onClose} disabled={busy}><X size={18} /></button>
         <div className="modal-icon"><ShieldCheck size={22} /></div>
-        <h2>{step === "review" ? "Review before cleanup" : step === "preview" ? "Cleanup preview" : "Cleanup result"}</h2>
+        <h2>{step === "review" ? t("dialog.review.title") : step === "preview" ? t("dialog.preview.title") : t("dialog.result.title")}</h2>
         <p>
-          {step === "review" && "Elora shows exactly what is selected and re-verifies everything before touching a file. Nothing happens until you confirm after the preview."}
-          {step === "preview" && "This dry run verified the plan against the live volume and filesystem. No file has been changed."}
-          {step === "result" && "The run finished. Every removal attempt and outcome is recorded in the audit log."}
+          {step === "review" && t("dialog.review.desc")}
+          {step === "preview" && t("dialog.preview.desc")}
+          {step === "result" && t("dialog.result.desc")}
         </p>
 
         {volumeIds.length > 1 && (
           <div className="volume-tabs">
-            <span className="mini-label">VOLUME</span>
+            <span className="mini-label">{t("dialog.volume")}</span>
             {volumeIds.map((id) => (
               <button
                 key={id}
@@ -1734,7 +1906,7 @@ function CleanupDialog(props: {
                 onClick={() => { setActiveVolumeId(id); resetFlow(); }}
                 disabled={busy}
               >
-                Volume #{id} · {entries.filter((entry) => entry.volumeId === id).length} selected
+                {t("dialog.volumeTab", { id, count: entries.filter((entry) => entry.volumeId === id).length })}
               </button>
             ))}
           </div>
@@ -1747,17 +1919,17 @@ function CleanupDialog(props: {
             <div className="modal-detail">
               <Folder size={17} />
               <div>
-                <strong>{volumeEntries.length} selected {volumeEntries.length === 1 ? "item" : "items"} · {formatBytes(volumeBytes)}</strong>
-                <small>Volume #{activeVolumeId ?? "—"}</small>
+                <strong>{t("dialog.selectedItems", { items: tn("count.items", volumeEntries.length), size: formatBytes(volumeBytes) })}</strong>
+                <small>{t("dialog.volumeId", { id: activeVolumeId ?? "—" })}</small>
               </div>
-              <span className="safe-tag">REVIEW</span>
+              <span className="safe-tag">{t("dialog.reviewTag")}</span>
             </div>
 
             <div className="modal-scroll">
               {volumeEntries.map((entry) => (
                 <div className="cleanup-item" key={entry.key}>
                   <div>
-                    <strong>{entry.label}</strong>
+                    <strong>{entryLabel(t, entry)}</strong>
                     <small title={entry.detail}>{entry.detail}</small>
                   </div>
                   <span>{formatBytes(entry.size)}</span>
@@ -1765,30 +1937,30 @@ function CleanupDialog(props: {
               ))}
             </div>
 
-            <div className="mini-label spaced-label">REMOVAL MODE</div>
+            <div className="mini-label spaced-label">{t("dialog.removalMode")}</div>
             <label className={`radio-row ${mode === "recycle_bin" ? "selected" : ""}`}>
               <input type="radio" name="cleanup-mode" checked={mode === "recycle_bin"} onChange={() => { setMode("recycle_bin"); resetFlow(); }} />
-              <span><strong>Recycle Bin / Trash (default)</strong><small>Files are moved to the platform trash so they can be restored.</small></span>
+              <span><strong>{t("dialog.mode.recycle")}</strong><small>{t("dialog.mode.recycleHint")}</small></span>
             </label>
             <label className={`radio-row ${mode === "permanent_delete" ? "selected" : ""}`}>
               <input type="radio" name="cleanup-mode" checked={mode === "permanent_delete"} onChange={() => { setMode("permanent_delete"); resetFlow(); }} />
-              <span><strong>Delete permanently</strong><small>Files are removed without going to the trash. This cannot be undone.</small></span>
+              <span><strong>{t("dialog.mode.permanent")}</strong><small>{t("dialog.mode.permanentHint")}</small></span>
             </label>
 
             {!removalSupported && (
               <div className="warning-box">
                 <AlertTriangle size={15} />
                 <div>
-                  <strong>Execution is not supported by this build&apos;s backend.</strong>
-                  <div>{backend?.note ?? METADATA_WARNING}</div>
+                  <strong>{t("dialog.unsupported.title")}</strong>
+                  <div>{backend ? backendNoteText(t, backend) : t("dialog.metadataWarning")}</div>
                 </div>
               </div>
             )}
 
             <div className="modal-actions">
-              <button className="secondary-button" onClick={onClose} disabled={busy}>Cancel</button>
+              <button className="secondary-button" onClick={onClose} disabled={busy}>{t("action.cancel")}</button>
               <button className="primary-button" onClick={() => void handlePreview()} disabled={busy || volumeEntries.length === 0 || activeVolumeId === null}>
-                {busy ? <span className="spinner" /> : <ShieldCheck size={14} />} Preview cleanup
+                {busy ? <span className="spinner" /> : <ShieldCheck size={14} />} {t("action.previewCleanup")}
               </button>
             </div>
           </>
@@ -1798,16 +1970,16 @@ function CleanupDialog(props: {
           <>
             <CleanupResultSummary result={preview} />
             {preview.refusal && (
-              <div className="error-box"><AlertTriangle size={15} /><div><strong>Run refused: {humanizeCode(preview.refusal)}</strong><div>{REFUSAL_LABELS[preview.refusal] ?? "The plan did not pass live verification."}</div></div></div>
+              <div className="error-box"><AlertTriangle size={15} /><div><strong>{t("dialog.refused", { code: humanizeCode(preview.refusal) })}</strong><div>{codeLabel(t, "refusal", preview.refusal, t("dialog.refusalFallbackPreview"))}</div></div></div>
             )}
             {!preview.plan.ready && !preview.refusal && (
               <div className="warning-box">
                 <AlertTriangle size={15} />
                 <div>
-                  <strong>Plan is not executable</strong>
+                  <strong>{t("dialog.planNotExecutable")}</strong>
                   <div>
-                    {preview.plan.skipReason ? `${humanizeCode(preview.plan.skipReason, SKIP_REASON_LABELS)}. ` : ""}
-                    {preview.plan.selectedCount === 0 ? "No item passed the selection checks." : "The plan has blocked items only."} Run analysis again if files or the index changed.
+                    {preview.plan.skipReason ? `${codeLabel(t, "skip", preview.plan.skipReason)}. ` : ""}
+                    {preview.plan.selectedCount === 0 ? t("dialog.noItemPassed") : t("dialog.blockedOnly")} {t("dialog.rerunAnalysis")}
                   </div>
                 </div>
               </div>
@@ -1816,22 +1988,22 @@ function CleanupDialog(props: {
               <div className="warning-box">
                 <AlertTriangle size={15} />
                 <div>
-                  <strong>This platform&apos;s cleanup backend cannot remove files in this build.</strong>
-                  <div>{preview.backend.note} Confirming will still call the real executor and record its refusal.</div>
+                  <strong>{t("dialog.platformCannotRemove")}</strong>
+                  <div>{backendNoteText(t, preview.backend)} {t("dialog.willStillCall")}</div>
                 </div>
               </div>
             )}
             <CleanupItems result={preview} />
             <div className="modal-actions">
-              <button className="secondary-button" onClick={resetFlow} disabled={busy}><ArrowLeft size={14} /> Back</button>
-              <button className="secondary-button" onClick={onClose} disabled={busy}>Close</button>
+              <button className="secondary-button" onClick={resetFlow} disabled={busy}><ArrowLeft size={14} /> {t("action.back")}</button>
+              <button className="secondary-button" onClick={onClose} disabled={busy}>{t("action.close")}</button>
               <button
                 className={mode === "permanent_delete" ? "primary-button danger-button" : "primary-button"}
                 onClick={() => void handleExecute()}
                 disabled={busy || !preview.plan.ready}
               >
                 {busy ? <span className="spinner" /> : <Trash2 size={14} />}
-                {mode === "permanent_delete" ? "Confirm permanent delete" : "Confirm recycle-bin cleanup"}
+                {mode === "permanent_delete" ? t("action.confirmPermanent") : t("action.confirmRecycle")}
               </button>
             </div>
           </>
@@ -1841,24 +2013,24 @@ function CleanupDialog(props: {
           <>
             <CleanupResultSummary result={result} />
             {result.refusal && (
-              <div className="error-box"><AlertTriangle size={15} /><div><strong>Run refused: {humanizeCode(result.refusal)}</strong><div>{REFUSAL_LABELS[result.refusal] ?? "Nothing further was touched."}</div></div></div>
+              <div className="error-box"><AlertTriangle size={15} /><div><strong>{t("dialog.refused", { code: humanizeCode(result.refusal) })}</strong><div>{codeLabel(t, "refusal", result.refusal, t("dialog.refusalFallbackResult"))}</div></div></div>
             )}
             {!result.refusal && result.summary.completed === 0 && result.summary.failed === 0 && (
-              <div className="warning-box"><AlertTriangle size={15} /><div>No item completed. Nothing was removed.</div></div>
+              <div className="warning-box"><AlertTriangle size={15} /><div>{t("dialog.noItemCompleted")}</div></div>
             )}
             {!result.backend.removalSupported && (
               <div className="warning-box">
                 <AlertTriangle size={15} />
-                <div><strong>Backend {result.backend.name} does not remove files in this build.</strong><div>{result.backend.note}</div></div>
+                <div><strong>{t("dialog.backendNoRemove", { name: result.backend.name })}</strong><div>{backendNoteText(t, result.backend)}</div></div>
               </div>
             )}
             <div className="audit-path">
               <ShieldCheck size={15} />
-              <div><strong>Audit log</strong><small>{result.auditPath ?? "No audit log was opened for this run."}</small></div>
+              <div><strong>{t("dialog.auditLog")}</strong><small>{result.auditPath ?? t("dialog.noAuditLog")}</small></div>
             </div>
             <CleanupItems result={result} />
             <div className="modal-actions">
-              <button className="primary-button" onClick={onClose} disabled={busy}>Done</button>
+              <button className="primary-button" onClick={onClose} disabled={busy}>{t("action.done")}</button>
             </div>
           </>
         )}
@@ -1868,23 +2040,24 @@ function CleanupDialog(props: {
 }
 
 function CleanupResultSummary({ result }: { result: CleanupResult }) {
+  const { t } = useI18n();
   return (
     <>
       <div className="plan-status-row">
-        <span className={`pill ${result.plan.ready ? "ok" : "warn"}`}>{result.plan.ready ? "PLAN READY" : "PLAN BLOCKED"}</span>
-        <span className="pill">{result.mode === "recycle_bin" ? "RECYCLE BIN" : "PERMANENT DELETE"}</span>
-        <span className="pill">{result.dryRun ? "DRY RUN" : "EXECUTED"}</span>
-        <span className="pill">OP {result.operationId}</span>
+        <span className={`pill ${result.plan.ready ? "ok" : "warn"}`}>{result.plan.ready ? t("summary.planReady") : t("summary.planBlocked")}</span>
+        <span className="pill">{result.mode === "recycle_bin" ? t("summary.recycleBin") : t("summary.permanentDelete")}</span>
+        <span className="pill">{result.dryRun ? t("summary.dryRun") : t("summary.executed")}</span>
+        <span className="pill">{t("summary.operation", { id: result.operationId })}</span>
       </div>
       <div className="summary-grid">
-        <div><span>{result.dryRun ? "Would affect" : "Affected"}</span><strong>{formatBytes(result.affectedBytes)}</strong></div>
-        <div><span>Selected items</span><strong>{result.plan.selectedCount} / {result.plan.itemCount}</strong></div>
-        <div><span>{result.dryRun ? "Verified" : "Completed"}</span><strong>{result.dryRun ? result.summary.verified : result.summary.completed}</strong></div>
-        <div><span>Blocked / skipped / failed</span><strong>{result.summary.blocked} / {result.summary.skipped} / {result.summary.failed + result.summary.partial}</strong></div>
+        <div><span>{result.dryRun ? t("summary.wouldAffect") : t("summary.affected")}</span><strong>{formatBytes(result.affectedBytes)}</strong></div>
+        <div><span>{t("summary.selectedItems")}</span><strong>{result.plan.selectedCount} / {result.plan.itemCount}</strong></div>
+        <div><span>{result.dryRun ? t("summary.verified") : t("summary.completed")}</span><strong>{result.dryRun ? result.summary.verified : result.summary.completed}</strong></div>
+        <div><span>{t("summary.blockedSkippedFailed")}</span><strong>{result.summary.blocked} / {result.summary.skipped} / {result.summary.failed + result.summary.partial}</strong></div>
       </div>
       {result.plan.scopes.length > 0 && (
         <div className="muted-note scope-note">
-          Cleanup scope{result.plan.scopes.length === 1 ? "" : "s"}: {result.plan.scopes.join(", ")}
+          {t(result.plan.scopes.length === 1 ? "summary.scope" : "summary.scopes", { scopes: result.plan.scopes.join(", ") })}
         </div>
       )}
     </>
@@ -1892,6 +2065,7 @@ function CleanupResultSummary({ result }: { result: CleanupResult }) {
 }
 
 function CleanupItems({ result }: { result: CleanupResult }) {
+  const { t } = useI18n();
   const reportById = new Map(result.items.map((item) => [item.index, item]));
   return (
     <div className="modal-scroll cleanup-items">
@@ -1904,29 +2078,29 @@ function CleanupItems({ result }: { result: CleanupResult }) {
           <div className="cleanup-result-item" key={item.index}>
             <div className="cleanup-result-head">
               <div>
-                <strong>{item.originKind === "duplicate_copy" ? "Duplicate copy" : (RULE_TITLES[item.originDetail] ?? item.originDetail)}</strong>
-                <small>{item.size !== null ? formatBytes(item.size) : "size unknown"}{item.modified ? ` · modified ${formatDate(item.modified)}` : ""}</small>
+                <strong>{item.originKind === "duplicate_copy" ? t("items.duplicateCopy") : ruleShortTitle(t, item.originDetail, item.originDetail)}</strong>
+                <small>{item.size !== null ? formatBytes(item.size) : t("items.sizeUnknown")}{item.modified ? t("items.modifiedSuffix", { date: formatDate(item.modified) }) : ""}</small>
               </div>
               <span className={`pill ${item.status === "selected" ? "ok" : "warn"}`}>
-                {item.status === "selected" ? "SELECTED" : "BLOCKED"}
+                {item.status === "selected" ? t("items.selected") : t("items.blocked")}
               </span>
             </div>
             {item.paths.map((path) => <div className="path-text" key={path}>{path}</div>)}
-            {item.keeper && <div className="muted-note">Keeper: {item.keeper}</div>}
-            {item.blockReason && <div className="muted-note">Selection block: {humanizeCode(item.blockReason, BLOCK_REASON_LABELS)}</div>}
+            {item.keeper && <div className="muted-note">{t("items.keeper", { path: item.keeper })}</div>}
+            {item.blockReason && <div className="muted-note">{t("items.selectionBlock", { reason: codeLabel(t, "block", item.blockReason) })}</div>}
             {report && (
               <div className={`verdict-line verdict-${verdict || "none"}`}>
-                <strong>{humanizeCode(verdict)}</strong>
-                {blockReason && verdict === "blocked" ? ` · ${humanizeCode(blockReason, BLOCK_REASON_LABELS)}` : ""}
-                {refusal ? ` · ${humanizeCode(refusal)}` : ""}
-                {report.observedSize !== null ? ` · observed ${formatBytes(report.observedSize)}` : ""}
+                <strong>{codeLabel(t, "verdict", verdict)}</strong>
+                {blockReason && verdict === "blocked" ? ` · ${codeLabel(t, "block", blockReason)}` : ""}
+                {refusal ? ` · ${codeLabel(t, "refusal", refusal, humanizeCode(refusal))}` : ""}
+                {report.observedSize !== null ? t("items.observed", { size: formatBytes(report.observedSize) }) : ""}
               </div>
             )}
             {report && report.paths.map((pathResult) => (
               <div className="path-result" key={pathResult.path}>
                 <span className="ellipsis" title={pathResult.path}>{pathResult.path}</span>
                 <span className={`outcome outcome-${pathResult.outcome}`}>
-                  {humanizeCode(pathResult.outcome)}
+                  {codeLabel(t, "outcome", pathResult.outcome)}
                   {pathResult.destination ? ` → ${pathResult.destination}` : ""}
                   {pathResult.message ? ` · ${pathResult.message}` : ""}
                 </span>

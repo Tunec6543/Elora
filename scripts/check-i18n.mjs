@@ -1,5 +1,5 @@
 // Verifies that the ru and en dictionaries stay in sync: same keys, same
-// {placeholders}, same leading whitespace, and all four Russian plural forms.
+// {placeholders} (each name used once per string), same leading whitespace, and all four Russian plural forms.
 import { readFileSync } from "node:fs";
 
 const load = (file) => {
@@ -16,6 +16,16 @@ const en = load(new URL("../src/lib/messages.en.ts", import.meta.url));
 const ru = load(new URL("../src/lib/messages.ru.ts", import.meta.url));
 const placeholders = (text) => (text.match(/\{\w+\}/g) ?? []).sort().join(",");
 const problems = [];
+
+for (const [language, messages] of [["en", en], ["ru", ru]]) {
+  for (const [key, text] of Object.entries(messages)) {
+    const names = text.match(/\{\w+\}/g) ?? [];
+    const repeated = [...new Set(names.filter((name, index) => names.indexOf(name) !== index))];
+    if (repeated.length > 0) {
+      problems.push(`repeated placeholder in ${language}: ${key} (${repeated.join(", ")})`);
+    }
+  }
+}
 
 for (const key of Object.keys(en)) {
   if (!(key in ru)) {

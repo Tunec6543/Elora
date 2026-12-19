@@ -1,33 +1,53 @@
+import { intlLocale, t, tn } from "./i18n";
+import type { MessageKey } from "./i18n";
+
+// All helpers below read the active application locale (see i18n.ts), which the
+// I18nProvider updates before re-rendering, so output follows the language switch.
+
+const numberFormats = new Map<string, Intl.NumberFormat>();
+
+function numberFormat(minDigits: number, maxDigits: number): Intl.NumberFormat {
+  const locale = intlLocale();
+  const key = `${locale}:${minDigits}:${maxDigits}`;
+  let format = numberFormats.get(key);
+  if (!format) {
+    format = new Intl.NumberFormat(locale, { minimumFractionDigits: minDigits, maximumFractionDigits: maxDigits });
+    numberFormats.set(key, format);
+  }
+  return format;
+}
+
+const BYTE_UNIT_KEYS: MessageKey[] = ["unit.kb", "unit.mb", "unit.gb", "unit.tb", "unit.pb"];
+
 export function formatBytes(bytes: number | null | undefined, digits?: number): string {
   if (bytes === null || bytes === undefined || Number.isNaN(bytes)) {
     return "—";
   }
   if (bytes < 1024) {
-    return `${bytes} B`;
+    return `${numberFormat(0, 0).format(bytes)} ${t("unit.b")}`;
   }
-  const units = ["KB", "MB", "GB", "TB", "PB"];
   let value = bytes / 1024;
   let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
+  while (value >= 1024 && unit < BYTE_UNIT_KEYS.length - 1) {
     value /= 1024;
     unit += 1;
   }
   const decimals = digits ?? (value >= 100 ? 0 : value >= 10 ? 1 : 2);
-  return `${value.toFixed(decimals)} ${units[unit]}`;
+  return `${numberFormat(decimals, decimals).format(value)} ${t(BYTE_UNIT_KEYS[unit])}`;
 }
 
 export function formatNumber(value: number | null | undefined): string {
   if (value === null || value === undefined || Number.isNaN(value)) {
     return "—";
   }
-  return value.toLocaleString();
+  return numberFormat(0, 20).format(value);
 }
 
 export function formatDate(unixSeconds: number | null | undefined): string {
   if (!unixSeconds) {
     return "—";
   }
-  return new Date(unixSeconds * 1000).toLocaleDateString(undefined, {
+  return new Date(unixSeconds * 1000).toLocaleDateString(intlLocale(), {
     month: "short",
     day: "numeric",
     year: "numeric"
@@ -38,7 +58,7 @@ export function formatDateTime(unixSeconds: number | null | undefined): string {
   if (!unixSeconds) {
     return "—";
   }
-  return new Date(unixSeconds * 1000).toLocaleString(undefined, {
+  return new Date(unixSeconds * 1000).toLocaleString(intlLocale(), {
     month: "short",
     day: "numeric",
     year: "numeric",
@@ -49,22 +69,21 @@ export function formatDateTime(unixSeconds: number | null | undefined): string {
 
 export function formatRelativeAge(unixSeconds: number | null | undefined): string {
   if (!unixSeconds) {
-    return "Never";
+    return t("time.never");
   }
   const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSeconds);
-  if (diff < 60) return "just now";
-  if (diff < 3600) return `${Math.floor(diff / 60)} min ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)} h ago`;
-  const days = Math.floor(diff / 86400);
-  return days === 1 ? "1 day ago" : `${days} days ago`;
+  if (diff < 60) return t("time.justNow");
+  if (diff < 3600) return t("time.minAgo", { n: Math.floor(diff / 60) });
+  if (diff < 86400) return t("time.hAgo", { n: Math.floor(diff / 3600) });
+  return t("time.daysAgo", { days: tn("count.days", Math.floor(diff / 86400)) });
 }
 
 export function formatDuration(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined) return "—";
-  if (seconds < 60) return `${Math.round(seconds)}s`;
-  if (seconds < 3600) return `${Math.round(seconds / 60)} min`;
-  if (seconds < 86400) return `${(seconds / 3600).toFixed(1)} h`;
-  return `${(seconds / 86400).toFixed(1)} days`;
+  if (seconds < 60) return t("duration.seconds", { value: numberFormat(0, 0).format(seconds) });
+  if (seconds < 3600) return t("duration.minutes", { value: numberFormat(0, 0).format(seconds / 60) });
+  if (seconds < 86400) return t("duration.hours", { value: numberFormat(1, 1).format(seconds / 3600) });
+  return t("duration.days", { value: numberFormat(1, 1).format(seconds / 86400) });
 }
 
 export function errorMessage(error: unknown): string {

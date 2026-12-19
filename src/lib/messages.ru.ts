@@ -290,7 +290,7 @@ export const ru: Record<MessageKey, string> = {
   "recs.staleScan": "УСТАРЕВШЕЕ СКАНИРОВАНИЕ",
   "recs.related": "Связанные: {paths}",
   "recs.relatedMore": " и ещё {count}",
-  "recs.evidenceMeta": " · уверенность {pct}% · риск {pct}%",
+  "recs.evidenceMeta": " · уверенность {confidence}% · риск {risk}%",
   "recs.reclaimable": "можно освободить",
 
   // History
@@ -324,7 +324,7 @@ export const ru: Record<MessageKey, string> = {
   "dup.locked": "ЗАБЛОКИРОВАНО",
   "dup.modified": "Изменён {date}",
   "dup.modifiedUnknown": "Время изменения недоступно",
-  "dup.aliasesRemoved": " · вместе удаляется: {aliases}",
+  "dup.aliasesRemoved": " · вместе удаляется: {aliases} (жёсткие ссылки)",
   "dup.reasonSuffix": " · {reason}",
   "dup.action.leave": "оставить",
   "dup.action.delete": "удалить",
@@ -468,6 +468,16 @@ export const ru: Record<MessageKey, string> = {
   "time.minAgo": "{n} мин назад",
   "time.hAgo": "{n} ч назад",
   "time.daysAgo": "{days} назад",
+  "duration.seconds": "{value} с",
+  "duration.minutes": "{value} мин",
+  "duration.hours": "{value} ч",
+  "duration.days": "{value} дн.",
+  "unit.b": "Б",
+  "unit.kb": "КБ",
+  "unit.mb": "МБ",
+  "unit.gb": "ГБ",
+  "unit.tb": "ТБ",
+  "unit.pb": "ПБ",
 
   // Backend errors and notes
   "error.backendUnavailable": "Бэкенд Elora на Rust не подключён. Запустите настольное приложение командой `npm run tauri dev` (или собранный исполняемый файл Elora), чтобы работать с реальными данными хранилища.",

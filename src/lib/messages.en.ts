@@ -288,7 +288,7 @@ export const en = {
   "recs.staleScan": "STALE SCAN",
   "recs.related": "Related: {paths}",
   "recs.relatedMore": " +{count} more",
-  "recs.evidenceMeta": " · confidence {pct}% · risk {pct}%",
+  "recs.evidenceMeta": " · confidence {confidence}% · risk {risk}%",
   "recs.reclaimable": "reclaimable",
 
   // History
@@ -322,7 +322,7 @@ export const en = {
   "dup.locked": "LOCKED",
   "dup.modified": "Modified {date}",
   "dup.modifiedUnknown": "Modification time unavailable",
-  "dup.aliasesRemoved": " · {aliases} removed together",
+  "dup.aliasesRemoved": " · {aliases} (hard-link) removed together",
   "dup.reasonSuffix": " · {reason}",
   "dup.action.leave": "leave",
   "dup.action.delete": "delete",
@@ -464,6 +464,16 @@ export const en = {
   "time.minAgo": "{n} min ago",
   "time.hAgo": "{n} h ago",
   "time.daysAgo": "{days} ago",
+  "duration.seconds": "{value}s",
+  "duration.minutes": "{value} min",
+  "duration.hours": "{value} h",
+  "duration.days": "{value} days",
+  "unit.b": "B",
+  "unit.kb": "KB",
+  "unit.mb": "MB",
+  "unit.gb": "GB",
+  "unit.tb": "TB",
+  "unit.pb": "PB",
 
   // Backend errors and notes
   "error.backendUnavailable": "Elora's Rust backend is not connected. Launch the desktop app with `npm run tauri dev` (or the built Elora executable) to use real storage data.",
