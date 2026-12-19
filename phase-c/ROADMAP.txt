@@ -1,0 +1,425 @@
+ELORA ROADMAP
+=============
+Last updated: 2026-12-17 (delivery 2)
+STATUS: PHASE A (elora-core multi-volume) CLOSED 2026-12-15. PHASE B (engine foundation: B1 read-only handle, B2 elora-engine)
+CLOSED 2026-12-16 by user decision after Windows and Linux verification. B1 Linux verification was performed as part of the
+combined B1+B2 workspace run (no separate B1-only Linux run); this was accepted for Phase B closure. Phase C plan decisions were approved
+2026-12-16 (verify/C_PLAN.md section 0). Phase C (secure cleanup, crates/elora-cleanup) is IN PROGRESS, NOT CLOSED: C1, C2, C3, C4a, C5 and C6a are implemented and verified on Linux; delivery 2
+(2026-12-17: D1 audit log on the cleaned volume outside all scopes, D2 content re-verification with BLAKE3, golden Option A mechanism, test fixes; see verify/C_REPORT.md
+section 7) awaits review; Windows verification of delivery 2 not run and the Windows golden baseline must still be captured from the pre-Phase-C tree; C4b (Windows Shell
+backend: `windows = "=0.62.2"`, one isolated unsafe_code exception, RecycleItem only) is approved with conditions but NOT started; C6b is pending. The Windows backend is a fail-closed placeholder.
+Guide for subsequent sessions. Read together with CLAUDE.md and the latest verification reports.
+Update this file when a step is closed.
+
+
+1. PROJECT
+----------
+Elora: modern file manager for analyzing, monitoring and managing disk space.
+Stack: Rust, Tauri, React, TypeScript, Tailwind CSS, SQLite.
+Core idea: a custom "Storage Data Analysis Engine" - algorithms, statistics and rules only,
+no neural networks, no cloud AI. Priorities: storage, balance, performance, privacy.
+Features: drive analysis, used-space visualization, large file and duplicate detection,
+classification, change history, secure cleanup.
+Repo: Cargo workspace, crate crates/elora-core (no UI dependencies).
+The old prototype (eloraPrototype) is reference only.
+
+
+2. WORKING RULES
+----------------
+- Work on one approved step at a time. Never start the next step without explicit approval.
+- After each step: run tests, review migration and API changes, report, stop and wait.
+- Report Linux and Windows test totals separately (the user runs Windows).
+- Deliver a ZIP with only modified and new files. Say which files must be deleted.
+- Do not modify unrelated files. Do not change closed steps (A1 must not be modified).
+- Preserve existing architectural decisions.
+- English only. Be concise.
+- Sandbox: Rust 1.97 from apt (cargo-1.97, rustc-1.97, rustdoc-1.97; symlink them to
+  cargo/rustc/rustdoc in a PATH dir). Use --locked. Since A3.4 rustfmt and Clippy also install there
+  (apt: rustfmt-1.97, rust-1.97-clippy; binaries in /usr/lib/rust-1.97/bin).
+  The workspace requires Rust 1.89 (rust-version; File::try_lock for the process lock).
+
+
+3. DONE
+-------
+Core workspace, SQLite index (WAL, user_version migrations, schema v1), parallel scanner with
+own walker, incremental rescan with changes history, duplicate finder (size, quick hash,
+file-id hard-link merge, full BLAKE3), skipped-file reporting.
+
+A1  Volume identity and schema. CLOSED. Must not be modified.
+    Migration 0002, VolumeRegistry with leases and epochs, identity matching, sample check,
+    volume-relative scopes. Linux 118 tests, Windows 115. Report: verify/A1_VERIFICATION.md.
+
+A4a Fs abstraction and fault-injecting fake. CLOSED.
+    Trait Fs (read_dir, symlink_metadata, open, file_id), RealFs, FakeFs (test-only, cfg(test)).
+    Linux 147 tests, Windows 144. Report: A4a_REPORT.md.
+    Four current_behavior_* tests in fs/scenarios.rs pin today's behavior; expected to be
+    rewritten in A2.
+
+A2 Step 1  Error classification. CLOSED.
+    Module device_error.rs. DeviceErrorClass: DeviceLost (definitive), Suspect (needs re-probe),
+    Permission, NotFound, Other. Code tables LINUX, UNIX_COMMON, WINDOWS.
+    Helpers: Error::device_error_class(), is_definitive_device_loss(), is_suspected_device_loss().
+    Linux 158 tests, Windows 155. Report: A2_STEP1_REPORT.md.
+    Key decisions: Linux EIO is Suspect; ESTALE and ENOTCONN are Suspect; Windows NOT_READY (21)
+    and IO_DEVICE (1117) are Suspect; definitive Windows codes 15, 20, 433, 1112, 1167, 1617.
+    CONFIRMED 2026-12-15 (user decision D1): Windows DEV_NOT_EXIST (55) and SEM_TIMEOUT (121) are Suspect (a dying USB or
+    network drive needs a re-probe), never confirmed device loss. Checked in device_error.rs and its table test.
+
+A2 Step 2  Interrupted-scan data model. CLOSED.
+    Migration 0003 (schema v3): scans.status gains 'interrupted', new column interrupt_reason
+    (CHECK ties the reason to the status; only 'device_lost' for now). Types ScanStatus and
+    InterruptReason (scan_status.rs), Error::DeviceLost, Index::interrupt_scan_device_lost
+    (marks a running scan interrupted and the volume offline in one transaction; only touches a
+    running scan that belongs to the volume). scan() behavior unchanged in this step.
+    Linux 165 tests passed (158 + 7); Windows suite passed (exact test count not reported).
+
+A2 Step 3  Device loss during a scan. CLOSED.
+    device_watch.rs (DeviceWatch, re-probe through Fs); scan() returns Error::DeviceLost and marks the scan
+    interrupted (device_lost) with the volume offline, previous index untouched;
+    VolumeRegistry::report_device_lost (called by the app/job layer, never by scan()).
+    Defaults: suspect threshold 3, probe_timeout 5 s (read_timeout 30 s and hang_cap 120 s are Step 4).
+    Linux 180 tests passed (165 + 15); Windows full suite 177 / 177 passed.
+    Selected Step 3 tests (cargo test -p elora-core -- device_watch scenarios report_device_lost):
+    Windows 53 / 53 passed, Linux 53 / 53. Report: A2_STEP3_REPORT.md.
+
+A2 Step 4  Hung I/O. CLOSED.
+    read_timeout 30 s: one directory read past it triggers one immediate re-probe (suspect_threshold 3 stays
+    for ordinary device errors); hang_cap 120 s: final probe, then DeviceLost if confirmed, otherwise a
+    timeout-style Error::Io (status failed, never DeviceLost). Workers are owned threads (Arc state, one
+    mutex never held during I/O); a worker stuck in an OS call is abandoned, not terminated. Probes run on
+    a helper thread and are cancellable; cancellation returns promptly without terminating an OS call.
+    Abandoned threads (stuck workers and stuck probe threads) are counted per Index, exactly once each;
+    a scan reserves workers + 1 slots before any write and is refused if they are not available.
+    worker_limit = max(16, available_parallelism); abandon_cap = worker_limit + 1. Requests within the
+    limit, including threads = 0, are unchanged; only explicit requests above it are clamped.
+    Limitation: the root check and sample check at scan start run on the caller's thread and are not
+    interruptible. New modules: scan_workers.rs. Report: A2_STEP4_REPORT.md.
+    Verification (actual results):
+      cargo test --workspace --locked:  Linux 199 passed, 0 failed;  Windows 196 passed, 0 failed.
+      Selected tests (cargo test -p elora-core -- scan_workers scenarios device_watch):
+        72 passed on both platforms.
+    The 3-test difference (199 vs 196) is intentional and not caused by Step 4: three existing tests in
+    scan.rs are #[cfg(unix)] (symbolic_links_are_neither_followed_nor_counted,
+    unreadable_directories_are_counted_and_reported_with_their_path,
+    an_unreadable_directory_keeps_its_stored_rows_and_totals); the per-platform scope tests
+    (unix_scopes_respect_case / windows_scopes_ignore_case) cancel out. All Step 4 tests run on both.
+    Baseline checks, not Step 4 regressions: cargo fmt --check fails on both platforms in the same seven
+    files that already failed in the uploaded project (duplicates.rs, fs/fake.rs, fs/mod.rs,
+    fs/scenarios.rs, index/mod.rs, index/sample.rs, scan.rs); duplicates.rs and fs/mod.rs are untouched.
+    cargo clippy --workspace --all-targets --locked: no errors on both platforms; warnings are in existing
+    code (Linux: the same set as the uploaded project; Windows: also a large_enum_variant warning in the
+    unchanged fs/mod.rs).
+
+A2 Step 5  Lease validation. CLOSED.
+    Index::scan takes a required ScanGuard (lease_guard.rs: LeaseVerdict Current / Stale /
+    IdentityChanged; closures are guards; UncheckedLease is the explicit bypass for tests and demos).
+    The guard is called once, after the workers have exited and just before the final updates and the
+    commit; a cancellation check follows it, so cancellation wins over any verdict. It is not called when
+    the scan ended earlier (Cancelled, DeviceLost, hung-read errors). Stale -> Error::LeaseStale,
+    IdentityChanged -> Error::IdentityChanged: the scan transaction is rolled back (no partial index,
+    previous index untouched) and only afterwards the scan row is marked interrupted (lease_stale /
+    identity_changed) in a transaction of its own, via Index::interrupt_scan (lease reasons only; it
+    refuses DeviceLost and does not touch volumes.online). Migration 0004 (schema v4) adds the two
+    reasons. Registry, VolumeLease and other A1 code are unchanged. Report: A2_STEP5_REPORT.md.
+    Guard contract: the caller's guard probes the OS when called and compares identity; it answers
+    Stale if the lease cannot be confirmed current (including when identity cannot be determined).
+    After IdentityChanged the caller uses resolve_mismatch; after LeaseStale nothing more to record.
+    Residual race: the lease can still change between the guard's answer and the commit; closing it
+    atomically is A3's job (the writer actor). No production code in elora-core calls scan() yet: the
+    probe-based production guard belongs to the A3 job layer and the application (phase D).
+    Verification (actual results):
+      cargo test --workspace --locked:  Linux 216 passed;  Windows 213 passed.
+      Selected tests, Steps 3-4 (cargo test -p elora-core -- scan_workers scenarios device_watch):
+        80 on both platforms.
+      Step 5 tests (17; filter in A2_STEP5_REPORT.md): 17 on both platforms.
+    The 3-test difference (216 vs 213) is the same intentional one as before: three existing #[cfg(unix)]
+    tests in scan.rs. Baseline checks, not Step 5 regressions: cargo fmt --check still fails in the same
+    7 core files as in the uploaded project (duplicates.rs, fs/fake.rs, fs/mod.rs, fs/scenarios.rs,
+    index/mod.rs, index/sample.rs, scan.rs); the Step 5 code itself is formatted. cargo clippy
+    --workspace --all-targets --locked: no errors, only existing warnings.
+
+A3.1  Staging database and schema. CLOSED.
+     Added index/staging.rs and integrated staging support in index/mod.rs.
+     SQLite staging tables: stage_meta, stage_dirs, stage_children. Includes completion/error/
+     device-failure handling, incomplete-read protection, and reopen/relationship checks.
+     Windows: 221 tests passed, 0 failed. 8 new unit tests.
+     Linux result: not confirmed in the latest available report.
+
+A3.2  Replay staged listings. CLOSED.
+     Scanner writes listings to the separate staging database. StageReader streams staged
+     directories sequentially and replays them through the existing diff writer.
+     Preserves read/device errors; adds Index::open_with_staging_dir; removes the staging
+     database after a successful commit.
+     Windows: 223 tests passed, 0 failed (cargo test -p elora-core --locked, 10.51 s).
+     Linux result: not confirmed in the latest available report.
+
+A3.3a Stage cleanup and lease guard outside the write transaction. CLOSED.
+     StageGuard removes a scan's stage (and journal sidecars) on every exit except a committed
+     apply; a completed stage whose apply failed with a database/I/O/internal error is kept for the
+     A3.5 startup sweep. ScanGuard::check now runs before stage.complete(), never inside the write
+     transaction. Details: verify/A3_3A_REPORT.md.
+     Linux: 244 passed, 0 failed (verified; raw output in verify/a3_3a_linux.txt).
+     Windows: confirmed successful by the user; exact totals were not supplied (expected 241 =
+     244 minus the 3 cfg(unix) tests).
+
+A3.3b Writer ownership split. CLOSED.
+     IndexWriter is a cloneable handle to the actor that owns the only write connection; Index
+     keeps a read-only WAL connection (query_only) and routes every write through the writer
+     (volumes, interrupt, begin_scan, final scan status, the apply transaction). The apply runs on
+     the writer thread; its progress is delivered synchronously on the calling thread.
+     open_in_memory() is now a private temp-file WAL database removed on drop (staging included).
+     Details: verify/A3_3B_REPORT.md. Linux: 257 passed, 0 failed (verified).
+     Windows: confirmed successful by the user; exact totals were not supplied (expected 254).
+
+A3.3c Writer-side validation: epoch check and index_generation. CLOSED.
+     EpochCheck (thread-safe, memory only) is supplied by the guard (ScanGuard::epoch_check) and
+     asked on the writer thread before BEGIN IMMEDIATE and right before the commit; a stale lease
+     rolls the apply back with LeaseStale. EpochBoard is a ready-made implementation. The volume's
+     index_generation is read by begin_scan and compared right after BEGIN IMMEDIATE; a mismatch
+     is Error::IndexChanged, interrupt reason 'index_changed' (migration 0005, scans rebuilt), the
+     stage is removed. A final cancel check precedes the commit.
+     Details: verify/A3_3C_REPORT.md. Linux: 267 passed, 0 failed (verified).
+     Windows: 264 passed, 0 failed (reported by the user, finished in 12.84 s).
+
+A3.4 Per-volume job lock and concurrent scans (A3.4a, A3.4b, A3.4c). CLOSED. Plan: verify/A3_4_PLAN.md. Report: verify/A3_4_REPORT.md.
+     a) JobLocks/JobPermit (jobs.rs): one job per volume, try_acquire never waits, Error::VolumeBusy
+        before anything is read or written; the permit is released on success, error, cancel and
+        panic. begin_scan's stale-running sweep is scoped to the scanned volume (no global sweep).
+     b) Index::session(): own read connection, shares the writer, filesystem, job locks, staging
+        directory and scratch directory (removed by the last owner). The abandoned-worker budget is
+        per volume.
+     c) ScanCoordinator/ScanJob (coordinator.rs): scans on std threads, one session each; cancel,
+        join, panic -> Error::System; dropping a job or the coordinator cancels and joins.
+     Linux: 296 passed, 0 failed (verified); rustfmt clean; Clippy: no new warnings (lib 1, lib test
+     2, examples 5 + 8, all pre-existing; one needless borrow added by A3.3b was fixed).
+     Windows: 293 passed, 0 failed (reported by the user, finished in 13.99 s).
+
+A3.5 Staging policy, process lock, startup recovery (A3.5a, A3.5b, A3.5c). CLOSED.
+     Plan: verify/A3_5_PLAN.md. Report: verify/A3_5_REPORT.md.
+     a) staging_policy.rs: preflight (free space >= max(256 MB, 2 x estimate), 64 B per entry, from
+        the last completed scan of the root or used bytes / 64 KiB), 4 GiB cap enforced by SQLite
+        (max_page_count), Error::StagingFull, interrupt reason 'staging_full' (migration 0006),
+        location check (staging never inside the scanned directory; never on a scanned volume that
+        is not a known fixed disk; an undeterminable location is refused). A refusal before the
+        scan writes nothing; a cap or disk-full during the scan leaves the index untouched.
+     b) index/process_lock.rs: '<db>.lock' held with File::try_lock for the life of the index and its
+        sessions, taken before the database is opened, migrated or recovered; Error::AlreadyRunning.
+     c) index/recovery.rs: on open (never in sessions or throw-away indexes), after the lock and the
+        migrations: every 'running' scan becomes 'failed'; stage files of ours (strict name match)
+        are deleted, nothing else; retained stages are swept, never replayed.
+     rust-version raised to 1.89; the Clippy findings this enabled (collapsible if, is_multiple_of) were
+     fixed in 4 older lines, without any lint suppression.
+     Linux: 328 passed, 0 failed (verified); rustfmt clean; Clippy at the pre-A3.5 baseline.
+     Windows: 325 passed, 0 failed (reported by the user); rustfmt clean; Clippy lib 2, lib test 3,
+     examples 13 = the recorded Windows baseline (Linux set + the existing large_enum_variant in
+     fs/mod.rs): no new warnings (compared by count and by code analysis; the raw Windows output
+     was not supplied).
+
+A4b-1 and A4b-2. CLOSED (2026-12-13).
+     Plan: verify/A4b_PLAN.md. Report: verify/A4b_REPORT.md. No production code changed.
+     Linux: library 329 + crash_recovery 5 passed; fmt clean; Clippy at baseline.
+     Windows: library 326 + crash_recovery 5 passed; fmt clean; Clippy unchanged baseline
+     (lib 2, lib test 3, examples 13). Windows result reported by the user; raw output not in ZIP.
+     (Status at that date; A4b-3 was closed on 2026-12-15, see below.) Phase B was blocked until Phase A closed.
+
+4. PHASE A - MULTI-VOLUME (mandatory before elora-engine) - CLOSED 2026-12-15
+---------------------------------------------------------
+Closure: all items below are closed; the real-hardware checklist rows are accepted as documented limitations (see A4b-4 and
+verify/PHASE_A_EXIT.md). Gates carried forward: before the first real multi-drive use run the 8 deferred hardware rows and have a
+real Windows VolumeProbe; the engine and app always pass a probe-based ScanGuard; Phase B step 1 is the read-only handle.
+Goal: the core handles several devices (system SSD, HDD, USB, external, SD) correctly.
+Exit criteria: multi-volume and disconnect test suite green; the engine gets only a read-only
+handle plus the volume model (volume_id, media class, online, read_only, freshness).
+
+Decisions:
+- One shared SQLite database for all devices (volume_id keys inside it).
+- Scans are all-or-nothing: an interrupted scan keeps the previous index.
+- Phase A1-A4 must be finished before elora-engine starts.
+Order: A1, A4a, A2, A3, with A4b growing alongside.
+
+A2  Scan outcome semantics (needs A1 and A4a). CLOSED: Steps 1-5 complete. Closing A2 did not
+    complete Phase A at the time (A3 and A4b were still open then; all closed by 2026-12-15).
+    DeviceLost handling with re-probe and timeout; new scan status "interrupted" with a reason;
+    StagingFull and IdentityChanged outcomes; lease re-validation before the stage is completed;
+    abandonable workers for hung I/O; volume marked offline.
+    Outcome: pulling a drive never leaves a completed partial index.
+    Approved defaults: suspect_threshold 3, probe_timeout 5 s, read_timeout 30 s, hang_cap 120 s.
+    Steps:
+      1  Error classification ............................ CLOSED
+      2  Interrupted-scan data model (migration 0003) ..... CLOSED
+      3  Device loss during a scan, report_device_lost ..... CLOSED
+      4  Hung I/O: read_timeout, hang_cap, abandonable workers ... CLOSED
+      5  Lease validation before completion, IdentityChanged ... CLOSED
+    StagingFull is deferred to A3. The approved A2 plan document is not in the repo zip; ask the
+    user to supply it if needed.
+
+A3  Staged scan and writer actor (needs A1 and A2). Design accepted in six parts:
+    1. One SQLite staging file per scan under <app data>/staging, never on the scanned volume.
+       stage_meta (completion marker), stage_dirs, stage_children, no indexes, no main-DB access.
+       No custom binary format, no bulk SQL optimization for now. IMPLEMENTED in A3.1.
+    2. Staged listings are replayed through the existing diff writer. IMPLEMENTED in A3.2.
+    3. A single IndexWriter actor owns the only write connection; everyone else uses read-only
+       WAL connections. Applies a stage in one short BEGIN IMMEDIATE transaction, bumps
+       volumes.index_generation, marks the scan completed, deletes the stage.
+       A3.3a, A3.3b and A3.3c CLOSED (part 3 and the in-writer half of part 6 are done; migration
+       0005). A3.4 and A3.5 CLOSED: A3 is complete. NEXT: A4b (remaining tests and Phase A exit
+       criteria); plan and current implementation status in verify/A4b_PLAN.md.
+    4. Per-volume job lock: one job per volume, different volumes scan concurrently; scan and
+       cleanup on one volume are mutually exclusive. CLOSED in A3.4 (see above).
+    5. Staging directory with free-space preflight max(256 MB, 2x estimate), hard cap default
+       4 GB (configurable), startup cleanup, process lock file (single instance), stale running
+       scans marked failed at startup. CLOSED in A3.5 (see above).
+    6. VolumeLease epoch plus volumes.index_generation validation; A1 fingerprint and sample
+       checks kept. CLOSED in A3.3c.
+    Constraints:
+    - First-scan free-space estimates are heuristic, not guaranteed capacity; monitor actual
+      staging size and handle StagingFull without modifying the existing index.
+    - Epoch (in-memory presence changes) and index_generation (persisted index changes) stay
+      separate safeguards with distinct jobs.
+    - Apply progress is exposed; cancellation (checked between directories) rolls back.
+    - Readers see the previous committed index until the new one is fully applied.
+    - Never probe a device inside the write transaction. Fingerprint re-probe with timeout
+      happens before the stage is completed.
+    - Index::scan stays as a synchronous wrapper for single-volume tests.
+    Outcome: UI and engine never block on a scan; several volumes scan concurrently.
+
+A4b Remaining tests (last block of Phase A; A4b-1, A4b-2 and A4b-3 CLOSED)
+    - Multi-volume: independent diffs for identical relative paths, overlap rejection,
+      concurrent scans.
+    - Identity-matching table tests; migration test from schema v1.
+    - A3 tests: crash mid-apply, kill after complete stage, incomplete stage refused, tiny
+      filesystem for disk-full (done in A4b-3), epoch bump during scan, two volumes staged in parallel then
+      applied in order, reader sees old index until commit.
+    - Privileged OS tests: Windows VHD attach/detach, Linux loop device unmount mid-scan.
+    - Manual checklist with a real USB stick, SD card and external HDD.
+    - Windows equivalents for symlinks not followed, unreadable directory counted/reported,
+      and unreadable directory preserving stored rows.
+
+A4b-1 / A4b-2  CLOSED (2026-12-13).
+    Linux: library 329 + crash_recovery 5 passed; fmt clean; Clippy at baseline.
+    Windows: library 326 + crash_recovery 5 passed; fmt clean; Clippy unchanged baseline
+    (lib 2, lib test 3, examples 13). Windows result reported by the user; raw log not in ZIP.
+    A4b_REPORT.md records the race fix and both platform results.
+
+A4b-3  CLOSED (2026-12-15). Report: verify/A4b3_REPORT.md. Raw logs: verify/a4b3_linux_run.txt, verify/a4b3_windows_run.txt.
+    Test-only changes; no production code, no new dependency (only the #[cfg(test)] module of scan.rs, the new
+    tests/privileged.rs and verify/ scripts and docs differ from the uploaded project).
+    Linux: library 329 + crash_recovery 5 passed; privileged 2 ignored, script 7/7 passed (disk-full errno 28, loop detach
+    umount -l / umount -f / truncate x guards mount / unchecked); Unix scan tests also run as non-root: passed; fmt clean;
+    Clippy lib 1, lib test 2, examples 13; cleanup verified.
+    Windows (user, 2026-12-15, NT 10.0.26300, rustc/cargo 1.99.1): library 330 + crash_recovery 5 passed, 0 failed; privileged 2
+    ignored; fmt passed; Clippy lib 2, lib test 3, examples 13 = baseline; 4 Windows-only tests passed with no skip; disk-full on a
+    31 MB NTFS VHD: ERROR_DISK_FULL (112), 22,151,168 bytes written, StagingFull, index unchanged, recovery after freeing; detach of
+    a 127 MB VHD mid-scan: guard mount -> LeaseStale, guard unchecked -> Completed with 302/401 directories skipped (os error 3),
+    registry.refresh Removed (online 1 -> 0) then Arrived is_new=false (0 -> 1), later scan 1200 files; CLEANUP verified.
+    Accepted limitations (documented, no code change): an unguarded scan that loses its device completes with many skipped
+    directories (rows preserved; the engine must pass a probe-based guard; no degraded signal in A4b); a Windows VHD detach is
+    reported as ERROR_PATH_NOT_FOUND (NotFound) and is detected only by the guard and registry.refresh; Linux EIO is Suspect.
+
+A4b-4  CLOSED (2026-12-15) by user decision. Checklist: verify/MANUAL_CHECKLIST.md.
+    Rows: 3 AUTOMATED (12 full staging disk, 13 second instance, 14 kill during apply; Linux and Windows tests), 4 VIRTUAL (4, 5, 8, 10:
+    Linux loop device and Windows VHD only, no physical pull), 8 DEFERRED (1, 2, 3, 6, 7, 9, 11, 15: real USB / SD / HDD, NOT tested,
+    accepted as documented limitations). 0 rows were tested on physical hardware.
+    Gate: run the deferred rows (and, recommended, the 4 virtual ones) on real devices before the first real multi-drive use.
+
+A4b-5  CLOSED (2026-12-15). Review: verify/PHASE_A_EXIT.md. All requirements met or accepted as documented limitations; Linux and
+    Windows records current (Linux 329 + 5, Windows 330 + 5, fmt and Clippy at baseline on both). B1 resolved by decision (A4b-4); D1
+    (121 = Suspect) confirmed; D2 (read-only handle) moved to Phase B step 1.
+
+B1  Read-only handle for the engine (Phase B step 1, decision D2; "B1" here is the step, not the closed Phase A blocker).
+    CLOSED (2026-12-16) by user decision. Linux verification of B1 was performed as part of the combined B1+B2 workspace run (there is no separate B1-only Linux run); this was accepted for Phase B closure.
+    Implemented; verified on Windows and Linux 2026-12-15. Report: verify/B1_REPORT.md; logs
+    verify/b1_windows.txt, verify/b1_clippy_windows.txt, verify/b1_b2_linux.txt, verify/b1_b2_clippy_linux.txt. Index::reader() -> IndexReader (index/reader.rs): own read-only WAL connection, only the read
+    queries and the volume model (VolumeInfo), no scan, no writes, no staging. Shares the process lock and throw-away scratch
+    directory with its Index, so it may outlive the Index; one handle per thread (Send, not Sync). Read-query bodies moved to
+    &Connection functions shared by Index and IndexReader. No new dependency, migration or Cargo.toml/Cargo.lock change.
+    Windows: library 337 + crash_recovery 5 passed, 0 failed; privileged 2 ignored; fmt clean; Clippy lib 2, lib test 3 (2
+    duplicates), examples 13 = baseline, no warning in new/changed files. Linux: run on the B2 tree (it contains B1; no separate
+    B1-only run), all 10 index::reader::tests pass; full results under B2 below. B1's 336 + 5 expectation was arithmetic (339 - 3 B2
+    reader tests). No verification item remains open for B1.
+
+B2  elora-engine (Phase B step 2; approved plan: verify/B2_PLAN.md).
+    CLOSED (2026-12-16) by user decision.
+    Implemented; verified on Windows and Linux 2026-12-15. Report: verify/B2_REPORT.md; logs
+    verify/b2_windows.txt, verify/b2_fmt_windows.txt, verify/b2_clippy_windows.txt, verify/b1_b2_linux.txt,
+    verify/b1_b2_clippy_linux.txt.
+    Added workspace member crates/elora-engine with only path dependency elora-core and no external crates. Core read API
+    gained IndexReader methods root_totals, category_totals, largest_directories, completed_scans, size_statistics,
+    large_files, old_large_files (ordinary read-only SQL, shared PathResolver over &Connection, no migration/write path).
+    Engine provides volume-keyed Analysis (BTreeMap<VolumeId, VolumeAnalysis>), offline/read-only skip (offline wins),
+    never-scanned/stale freshness with configurable 7-day default, per-root median/MAD statistics and robust outliers, completed-
+    scan growth (partial/unknown/negative handling), time-to-full forecast (FullNow checked before non-positive growth; sample-
+    trend fallback), four deterministic rules (large_file, old_large_file, duplicate_files, large_directory) with evidence,
+    heuristic configurable confidence/risk, score = reclaimable_bytes * confidence * (1 - risk), and duplicate action planning
+    (Leave default; explicit Delete/HardLink; aliases included; keeper newest modified then smallest path; whole-group Leave for
+    protected/unverified paths; same-volume hard-link only; no filesystem operations). ProtectionPolicy keeps built-ins, supports
+    relative/absolute additions, case-insensitive lexical matching, directory ancestor/descendant handling, conservative mapping
+    and fail-closed unverified paths. Production IndexReader calls live only in collect.rs (boundary test enforces it).
+    Windows: core lib 340 + crash_recovery 5 passed, privileged 2 ignored; engine lib 30 + boundary 2 + integration 3 passed;
+    fmt clean; Clippy core lib 2, lib test 3 (2 duplicates), examples 13 = Windows baseline, engine all targets 0 warnings.
+    Mutation checks in a discarded scratch copy: threshold, scoring, keeper and protection mutations each failed the targeted
+    test. Linux (Ubuntu 24.04, rustc/cargo 1.97.1, --locked, B2 tree): core lib 339 + crash_recovery 5 passed, privileged 2 ignored;
+    engine lib 30 + boundary 2 + integration 3 passed; identical as root and as uid 65534 (unreadable-directory tests really run);
+    fmt clean; Clippy core lib 1, lib test 2 (1 duplicate), examples 13 = Linux baseline, engine all targets 0 warnings.
+    Why 339 on Linux, not the 340 + 5 expected earlier (wrong expectation, not a defect): Windows runs 5 core tests Linux does
+    not (4 windows_* in scan.rs + windows_scopes_ignore_case), Linux runs 4 Windows does not (3 cfg(unix) in scan.rs +
+    unix_scopes_respect_case); net Windows = Linux + 1, same gap as 329 vs 330 since A4b-3. Confirmed by a test-name diff of
+    verify/b2_windows.txt against the Linux test list. Closure: accepted by the user 2026-12-16; nothing remains open for B2.
+
+
+5. LATER PHASES
+---------------
+B  elora-engine (after A; A and B are CLOSED)
+   Step 1: CLOSED 2026-12-16 (verified on Windows and Linux 2026-12-15; Linux as part of the combined B1+B2 run, accepted for closure). Dedicated read-only handle for the engine
+   (decision D2): Index::reader() -> IndexReader in elora-core, only reads and the volume model (volume_id, media class,
+   online, read_only, freshness), no scan, no writes. Report: verify/B1_REPORT.md; details in section 3 under B1.
+   Step 2: CLOSED 2026-12-16 (implemented under verify/B2_PLAN.md; verified on Windows and Linux 2026-12-15). Report:
+   verify/B2_REPORT.md; details in section 3 under B2. crates/elora-engine provides the volume-keyed model, statistics
+   (outliers, per-volume growth, time-to-full forecast), four-rule pack, recommendations with evidence, scoring
+   reclaimable x confidence x (1 - risk), and duplicate action planning (delete / hard-link / leave; Leave default;
+   hard-link only within one volume; protected paths; keeper selection; no filesystem operations). Skips offline and
+   read-only volumes and flags stale data; production IndexReader access is confined to collect.rs.
+
+C  Secure cleanup executor - IN PROGRESS, NOT CLOSED (plan: verify/C_PLAN.md; report: verify/C_REPORT.md)
+   C1-C5 and C6a implemented and Linux-verified 2026-12-16; Windows not run; C4b NOT APPROVED; C6b pending.
+   Dry-run plan, Recycle Bin by default, protected-path denylist, audit log, re-verify size
+   and mtime before deleting, no actions on offline or read-only volumes.
+
+D  Tauri shell
+   Commands, streamed progress via Channel, app data dir for the database. A real Windows
+   VolumeProbe must exist before first real multi-drive use.
+
+E  React + TypeScript + Tailwind UI
+   Per-volume overview, treemap, recommendations, change history, duplicates, device
+   connect/disconnect handling.
+
+
+6. FUTURE (not blocking phase B)
+--------------------------------
+- Real Windows VolumeProbe via windows-sys (volume GUID, bus type, read-only,
+  SEM_FAILCRITICALERRORS; unsafe confined to one module); Linux and macOS probes; OS
+  notifications as poll triggers with debounce.
+- Per-media I/O scheduler (NVMe and SSD up to CPU count, HDD and flash 1-2 threads, serialize
+  per physical disk, background priority, physical device vs volume model).
+- USN journal incremental scan for NTFS; low-concurrency walk for FAT/exFAT.
+- Persistent hash cache keyed by volume, file id, size, mtime; cross-volume duplicate search.
+- Size on disk (allocated), case-insensitive names, scan exclusions, persisted duplicate
+  results, SQLite insert tuning, directory watchers, partial baseline for huge drives.
+- Bulk set-based apply and plan-based apply only if a need is measured; database per volume
+  only if writer contention is measured.
+
+
+7. NEXT ACTION
+--------------
+Phase A is CLOSED (2026-12-15). Nothing is open in Phase A.
+Phase B is CLOSED (2026-12-16) by user decision: B1 (read-only handle) and B2 (elora-engine) verified on Windows and Linux.
+Latest verified totals (run 2026-12-15): Windows core library 340 + crash_recovery 5, privileged 2 ignored, engine 30 + 2 + 3;
+Linux core library 339 + crash_recovery 5, privileged 2 ignored, engine 30 + 2 + 3; fmt and Clippy at baseline on both (the
+340 vs 339 gap is explained in section 3 under B2). The Linux run covered B1 only as part of the combined B1+B2 tree; there is no
+separate B1-only Linux run, and this was accepted for Phase B closure.
+Phase C: C1, C2, C3, C4a, C5, C6a implemented (crates/elora-cleanup; additive API in elora-core and elora-engine per verify/C1_API_PLAN.md).
+Linux 2026-12-16 (root and uid 65534): elora-cleanup library 32 + suite 88 (delivery 2); elora-core library 346 + crash_recovery 5, privileged 2 ignored;
+elora-engine library 35 + boundary 2 + integration 3; fmt clean; Clippy at baseline (elora-cleanup 0). Windows: NOT RUN.
+NEXT ACTION (user): review delivery 2 (verify/C_REPORT.md section 7); on Windows confirm that the golden difference is exactly the 11 separator lines, capture b2_baseline.windows.txt from the
+pre-Phase-C tree only, and run fmt/tests/Clippy on delivery 2. C4b starts after that review; C6b not before C4b. Phase C is not closed.
+Carried-forward gates: see section 4 and verify/PHASE_A_EXIT.md section 5.

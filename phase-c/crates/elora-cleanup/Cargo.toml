@@ -1,0 +1,16 @@
+[package]
+name = "elora-cleanup"
+description = "Elora secure cleanup executor: explicit plan, live verification, Recycle Bin by default, audit log. No UI dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+elora-core = { path = "../elora-core" }
+elora-engine = { path = "../elora-engine" }
+blake3.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+warning: very complex type used. Consider factoring parts into `type` definitions --> crates/elora-core/src/duplicates.rs:236:27
+  --> crates/elora-core/examples/scan.rs:27:16 warning: used `expect()` on a `Result` value
+  --> crates/elora-core/examples/scan.rs:56:21 warning: used `expect()` on a `Result` value
+  --> crates/elora-core/examples/scan.rs:60:5 warning: used `expect()` on an `Option` value
+  --> crates/elora-core/examples/scan.rs:65:18 warning: used `expect()` on a `Result` value
+  --> crates/elora-core/examples/scan.rs:65:18 warning: used `expect()` on a `Result` value
+   --> crates/elora-core/examples/scan.rs:98:19 warning: used `expect()` on a `Result` value
+   --> crates/elora-core/examples/scan.rs:128:23 warning: used `expect()` on a `Result` value
+warning: used `expect()` on a `Result` value --> crates/elora-core/examples/duplicates.rs:42:21
+warning: used `expect()` on a `Result` value --> crates/elora-core/examples/duplicates.rs:43:16
+warning: used `expect()` on a `Result` value --> crates/elora-core/examples/duplicates.rs:45:5
+warning: used `expect()` on a `Result` value --> crates/elora-core/examples/duplicates.rs:57:16
+warning: used `expect()` on a `Result` value --> crates/elora-core/examples/duplicates.rs:92:18

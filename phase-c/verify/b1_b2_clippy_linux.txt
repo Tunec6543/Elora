@@ -1,0 +1,6 @@
+cargo clippy --workspace --all-targets --locked (Linux, 1.97.1): rc=0
+warning: `elora-core` (example "duplicates") generated 5 warnings
+warning: `elora-core` (example "scan") generated 8 warnings
+warning: `elora-core` (lib test) generated 2 warnings (1 duplicate)
+warning: `elora-core` (lib) generated 1 warning
+elora-engine: 0 warnings on all targets

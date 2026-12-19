@@ -1,0 +1,308 @@
+# ELORA — Project Context Handoff
+## Current State: Demo Build · December 19, 2026
+
+You are rejoining the ELORA project after a period of inactivity.
+
+Your first task is to reconstruct the current project context from the repository and this handoff. Do not start implementing features immediately.
+
+The project is under active development, and a working Windows desktop demo is the immediate priority.
+
+---
+
+# 1. Project Identity
+
+**ELORA — Efficient Logic Optimized Rust Architecture**
+
+ELORA is a modern Windows-first desktop file manager and storage intelligence application.
+
+Its purpose is to rethink the traditional Windows Explorer experience, with an emphasis on:
+- Storage analysis and visualization.
+- File and folder navigation.
+- Disk usage intelligence.
+- Duplicate detection.
+- Safe cleanup recommendations.
+- Clear, accessible UI.
+- Efficient performance, including on weaker computers.
+
+Technology stack:
+- Rust
+- Tauri
+- React
+- TypeScript
+- Tailwind CSS / custom CSS
+- SQLite
+
+The application is not intended to use an LLM or neural network as its core engine. Its intelligence is deterministic and rule-based.
+
+Visual identity:
+- Minimal, premium desktop UI.
+- Soft UI influences.
+- Terracotta accent: `#BF4121`.
+- Light and dark themes.
+- Mascot: Ello, a small robotic crab. Animations should remain lightweight and event-driven.
+
+---
+
+# 2. Git and Branch Strategy
+
+The project has several branches with different purposes:
+
+- `main` — original untouched version.
+- `reworking` — primary development branch.
+- `demo-build` — isolated integration and demonstration branch.
+
+The immediate work is on `demo-build`.
+
+IMPORTANT:
+- Do not merge `demo-build` into `reworking` or `main`.
+- Do not modify the original branch.
+- Do not commit unless explicitly requested.
+- Keep demo integration isolated.
+- Inspect the actual Git branch and working tree before doing anything.
+
+---
+
+# 3. Architecture and Existing Components
+
+The project follows a hybrid architecture.
+
+Core:
+- `elora-core` — filesystem indexing, data models, index operations and core logic.
+- `elora-engine` — deterministic analysis, statistics and recommendations.
+- `elora-cleanup` — safe cleanup planning and execution boundaries.
+
+The Tauri application is a thin integration layer over these components.
+
+The React frontend communicates with the Rust backend through typed IPC commands.
+
+Do not duplicate core or engine logic in the frontend.
+
+Do not bypass existing safety checks or filesystem validation.
+
+---
+
+# 4. Current Demo Build
+
+A working Windows desktop executable has already been built.
+
+Expected executable location:
+
+`UI/src-tauri/target/release/elora.exe`
+
+The application was launched successfully outside the development server.
+
+The following features currently work:
+
+1. Light/dark theme switching.
+2. Disk scanning.
+3. Storage analysis.
+4. Scan history.
+5. Disk overview.
+6. Dashboard / Overview.
+
+The user personally tested a full scan of D:.
+
+Drive information from the latest test:
+- Volume label: `ТолстоЖир`
+- Drive: `D:\`
+- Indexed files: 179,222
+- Indexed size: 154.83 GiB
+- Directories: 47,386
+- Scan completed successfully.
+- Five folders could not be read.
+
+The application displays real backend data, not mock data.
+
+---
+
+# 5. Recent Audit Findings
+
+A read-only audit was performed against a disposable copy of the D: index.
+
+### Outlier scores
+
+The statistical calculation was correct.
+
+The UI previously displayed `z`, which was misleading because the value is a modified z-score.
+
+The label has been changed to `Score`.
+
+Do not modify the statistical formula.
+
+### File categories
+
+The `Other` category contains approximately 94.7% of indexed bytes.
+
+This is primarily due to the fixed extension whitelist and missing mappings for game resources, binary formats and build artifacts.
+
+This is a known classification limitation, not an indexing failure.
+
+Do not expand the category model without explicit approval.
+
+### Nested directory sizes
+
+Disk totals are correct and do not double-count nested directories.
+
+Directory sizes are inclusive subtree sizes.
+
+Do not sum parent and child directory sizes as independent storage consumption.
+
+### Cleanup recommendation aggregation
+
+A genuine UI/backend DTO issue was found.
+
+The application previously summed overlapping cleanup recommendations and displayed an incorrect global reclaimable total.
+
+That field and its accumulation logic have been removed.
+
+The UI now displays recommendation counts instead.
+
+Individual recommendation sizes remain available.
+
+---
+
+# 6. Recent Changes Already Applied
+
+The following changes were implemented and verified on `demo-build`:
+
+### `UI/src-tauri/src/dto.rs`
+- Removed `total_reclaimable_bytes` from `AnalysisView`.
+- Removed accumulation of overlapping recommendation sizes.
+- Preserved recommendation count.
+
+### `UI/src/lib/bridge.ts`
+- Removed `totalReclaimableBytes` from the TypeScript interface.
+
+### `UI/src/App.tsx`
+- Updated analysis completion notifications.
+- Replaced the misleading potential-cleanup aggregate with recommendation counts.
+- Updated analysis summary text.
+- Changed outlier label from `z` to `Score`.
+- Preserved individual recommendation sizes and cleanup execution logic.
+
+Verification:
+- `npm run build` — PASS.
+- `cargo check --all-targets --locked` — PASS.
+- `cargo clippy --all-targets --locked -- -D warnings` — PASS.
+- `cargo test --locked` — PASS, but reported zero tests in this crate.
+- No remaining references to the removed aggregate field were found.
+
+No commits or merges were made.
+
+---
+
+# 7. Current Known Limitations
+
+The user reports the following:
+
+### Not working or not implemented:
+1. File and folder browsing on disks needs investigation.
+2. Responsive adaptation for different window sizes.
+3. Application settings.
+4. Language switching.
+5. Font size preferences and other appearance settings.
+
+The exact current failure mode of file browsing has not yet been established.
+
+Do not assume it needs to be rewritten. Inspect the existing `browse_directory` backend command and frontend integration first.
+
+### Cleanup limitation
+
+Cleanup preview and planning are available.
+
+However, real Windows cleanup execution currently fails closed through the `windows-placeholder-fail-closed` backend.
+
+This is intentional safety behaviour.
+
+Do not claim Windows cleanup execution works.
+
+Do not weaken the fail-closed behaviour or bypass cleanup safety mechanisms.
+
+---
+
+# 8. Immediate Product Priorities
+
+The user has approximately two days remaining before the demonstration.
+
+Prioritize a working, polished application over architectural expansion.
+
+Suggested order:
+
+P0:
+- Ensure file/folder browsing works reliably.
+- Implement Russian and English localization.
+
+P1:
+- Responsive UI for common desktop window sizes.
+- Basic application settings:
+  - Language.
+  - Theme.
+  - Font size.
+  - Ello animations.
+
+P2:
+- Additional preferences and optional enhancements.
+- More complete file categorization.
+
+Localization requirements:
+- Russian (`ru`) as the default language.
+- English (`en`) supported.
+- Runtime switching without restarting.
+- Translate all interface text, notifications, statuses, dialogs and categories.
+- Never translate filesystem paths, filenames, drive labels or user-provided content.
+- Use proper Russian plural forms.
+- Avoid hardcoded UI strings scattered across React components.
+
+Avoid unnecessary localization dependencies or major refactoring.
+
+---
+
+# 9. Development Rules
+
+These rules are important:
+
+1. Read `AGENTS.md` and `CLAUDE.md` before making changes.
+2. Inspect the actual repository and Git state.
+3. Do not assume previous plans are still accurate.
+4. Do not modify `phase-c`, `elora-core` or `elora-engine` without explicit approval.
+5. Do not modify the original `main` or primary `reworking` branch.
+6. Do not introduce mock data into the working demo.
+7. Do not weaken filesystem safety or cleanup protections.
+8. Avoid large refactors.
+9. Preserve existing functionality.
+10. Verify every change with relevant builds and tests.
+11. Report modified files and remaining limitations.
+12. Never commit or merge without permission.
+
+The user prefers small, controlled implementation steps with verification and concise reports.
+
+---
+
+# 10. Your First Task — READ ONLY
+
+Before implementing anything:
+
+1. Read `AGENTS.md` and `CLAUDE.md`.
+2. Inspect the repository structure.
+3. Confirm the current Git branch.
+4. Check `git status`.
+5. Inspect the current Tauri commands and React frontend.
+6. Verify that the recent DTO and UI fixes are present.
+7. Identify the current state of file browsing.
+8. Identify whether localization work has already started or been completed by another agent.
+9. Identify the current state of responsive layout and application settings.
+
+Return a concise report:
+
+- Confirmed project state.
+- Current branch and working tree.
+- Existing functionality.
+- Missing functionality.
+- Any differences between this handoff and the actual repository.
+- Recommended next implementation step.
+
+**Do not modify any files during this initial audit.**
+
+Wait for explicit approval before implementing changes.
+
+The goal is to join the existing work safely, not restart the project or introduce a second competing implementation.

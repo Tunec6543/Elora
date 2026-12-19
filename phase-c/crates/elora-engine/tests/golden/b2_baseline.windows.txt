@@ -1,0 +1,934 @@
+== analysis
+AnalyzedVolume {
+    totals: RootTotals {
+        file_count: 105,
+        dir_count: 12,
+        bytes: 9500000,
+    },
+    categories: [
+        CategoryTotal {
+            category: Document,
+            file_count: 100,
+            bytes: 3500000,
+        },
+        CategoryTotal {
+            category: Video,
+            file_count: 5,
+            bytes: 6000000,
+        },
+    ],
+    largest_directories: [
+        DirectorySize {
+            path: "Users/Alice/Videos",
+            bytes: 6000000,
+            files: 5,
+        },
+        DirectorySize {
+            path: "Users/Alice/Docs",
+            bytes: 3000000,
+            files: 100,
+        },
+        DirectorySize {
+            path: "Users/Alice/Windows/Temp",
+            bytes: 2000000,
+            files: 3,
+        },
+        DirectorySize {
+            path: "Users/Alice/Protected",
+            bytes: 1500000,
+            files: 2,
+        },
+    ],
+    root_size_statistics: [
+        RootSizeStatistics {
+            root_id: 1,
+            files: Some(
+                SizeStatistics {
+                    count: 105,
+                    median: 10000,
+                    mad: 2000,
+                },
+            ),
+            directories: Some(
+                SizeStatistics {
+                    count: 11,
+                    median: 100000,
+                    mad: 50000,
+                },
+            ),
+        },
+    ],
+    outliers: [
+        Outlier {
+            kind: Directory,
+            path: "Users/Alice/Videos",
+            bytes: 6000000,
+            category: None,
+            robust_score: 79.58990961823822,
+        },
+        Outlier {
+            kind: Directory,
+            path: "Users/Alice/Docs",
+            bytes: 3000000,
+            category: None,
+            robust_score: 39.12046404964252,
+        },
+        Outlier {
+            kind: File,
+            path: "Users/Alice/Videos/big.mkv",
+            bytes: 3000000,
+            category: Some(
+                Video,
+            ),
+            robust_score: 1008.3636854175098,
+        },
+        Outlier {
+            kind: File,
+            path: "Users/Alice/Windows/huge.bin",
+            bytes: 2500000,
+            category: Some(
+                Other,
+            ),
+            robust_score: 839.7409955483611,
+        },
+        Outlier {
+            kind: Directory,
+            path: "Users/Alice/Windows/Temp",
+            bytes: 2000000,
+            category: None,
+            robust_score: 25.630648860110618,
+        },
+        Outlier {
+            kind: Directory,
+            path: "Users/Alice/Protected",
+            bytes: 1500000,
+            category: None,
+            robust_score: 18.885741265344663,
+        },
+    ],
+    growth: Growth {
+        bytes_per_day: Some(
+            175531.59525059588,
+        ),
+        span_secs: 1723000,
+        sample_count: 3,
+        partial: false,
+        unknown_reason: None,
+        has_skipped_dirs: true,
+    },
+    forecast: Forecast {
+        state: Filling {
+            days_to_full: 5.696980071151067,
+            forecast_at: 2492219,
+        },
+        basis: Some(
+            CompletedScans,
+        ),
+        bytes_per_day: Some(
+            175531.59525059588,
+        ),
+        available_bytes: Some(
+            1000000,
+        ),
+        sample_at: Some(
+            1999900,
+        ),
+        confidence: 0.4,
+        partial: true,
+        stale: false,
+    },
+    recommendations: [
+        Recommendation {
+            rule_id: "old_large_file",
+            volume_id: VolumeId(
+                1,
+            ),
+            title: "Old large file",
+            path: "Users/Alice/Videos/big.mkv",
+            related_paths: [],
+            duplicate_hash: None,
+            reclaimable_bytes: 3000000,
+            confidence: 0.85,
+            risk: 0.35,
+            score: 1657500.0,
+            evidence: [
+                SizeBytes(
+                    3000000,
+                ),
+                Category(
+                    Video,
+                ),
+                ModifiedAt(
+                    -32560000,
+                ),
+                AgeSecs(
+                    34560000,
+                ),
+                ScanAgeSecs(
+                    5000,
+                ),
+            ],
+            stale: false,
+        },
+        Recommendation {
+            rule_id: "large_file",
+            volume_id: VolumeId(
+                1,
+            ),
+            title: "Large file",
+            path: "Users/Alice/Videos/big.mkv",
+            related_paths: [],
+            duplicate_hash: None,
+            reclaimable_bytes: 3000000,
+            confidence: 0.75,
+            risk: 0.45,
+            score: 1237500.0,
+            evidence: [
+                SizeBytes(
+                    3000000,
+                ),
+                Category(
+                    Video,
+                ),
+                ModifiedAt(
+                    -32560000,
+                ),
+                ScanAgeSecs(
+                    5000,
+                ),
+            ],
+            stale: false,
+        },
+        Recommendation {
+            rule_id: "large_directory",
+            volume_id: VolumeId(
+                1,
+            ),
+            title: "Large directory",
+            path: "Users/Alice/Videos",
+            related_paths: [],
+            duplicate_hash: None,
+            reclaimable_bytes: 6000000,
+            confidence: 0.55,
+            risk: 0.65,
+            score: 1155000.0,
+            evidence: [
+                SizeBytes(
+                    6000000,
+                ),
+                FileCount(
+                    5,
+                ),
+                ScanAgeSecs(
+                    5000,
+                ),
+            ],
+            stale: false,
+        },
+        Recommendation {
+            rule_id: "large_file",
+            volume_id: VolumeId(
+                1,
+            ),
+            title: "Large file",
+            path: "Users/Alice/Windows/huge.bin",
+            related_paths: [],
+            duplicate_hash: None,
+            reclaimable_bytes: 2500000,
+            confidence: 0.75,
+            risk: 0.45,
+            score: 1031250.0000000001,
+            evidence: [
+                SizeBytes(
+                    2500000,
+                ),
+                Category(
+                    Other,
+                ),
+                ModifiedAt(
+                    1999990,
+                ),
+                ScanAgeSecs(
+                    5000,
+                ),
+            ],
+            stale: false,
+        },
+        Recommendation {
+            rule_id: "old_large_file",
+            volume_id: VolumeId(
+                1,
+            ),
+            title: "Old large file",
+            path: "Users/Alice/Docs/old.iso",
+            related_paths: [],
+            duplicate_hash: None,
+            reclaimable_bytes: 1100000,
+            confidence: 0.85,
+            risk: 0.35,
+            score: 607750.0,
+            evidence: [
+                SizeBytes(
+                    1100000,
+                ),
+                Category(
+                    Archive,
+                ),
+                ModifiedAt(
+                    -41200000,
+                ),
+                AgeSecs(
+                    43200000,
+                ),
+                ScanAgeSecs(
+                    5000,
+                ),
+            ],
+            stale: false,
+        },
+        Recommendation {
+            rule_id: "large_directory",
+            volume_id: VolumeId(
+                1,
+            ),
+            title: "Large directory",
+            path: "Users/Alice/Docs",
+            related_paths: [],
+            duplicate_hash: None,
+            reclaimable_bytes: 3000000,
+            confidence: 0.55,
+            risk: 0.65,
+            score: 577500.0,
+            evidence: [
+                SizeBytes(
+                    3000000,
+                ),
+                FileCount(
+                    100,
+                ),
+                ScanAgeSecs(
+                    5000,
+                ),
+            ],
+            stale: false,
+        },
+        Recommendation {
+            rule_id: "large_file",
+            volume_id: VolumeId(
+                1,
+            ),
+            title: "Large file",
+            path: "Users/Alice/Videos/medium.mkv",
+            related_paths: [],
+            duplicate_hash: None,
+            reclaimable_bytes: 1200000,
+            confidence: 0.75,
+            risk: 0.45,
+            score: 495000.00000000006,
+            evidence: [
+                SizeBytes(
+                    1200000,
+                ),
+                Category(
+                    Video,
+                ),
+                ScanAgeSecs(
+                    5000,
+                ),
+            ],
+            stale: false,
+        },
+        Recommendation {
+            rule_id: "large_directory",
+            volume_id: VolumeId(
+                1,
+            ),
+            title: "Large directory",
+            path: "Users/Alice/Windows/Temp",
+            related_paths: [],
+            duplicate_hash: None,
+            reclaimable_bytes: 2000000,
+            confidence: 0.55,
+            risk: 0.65,
+            score: 385000.0,
+            evidence: [
+                SizeBytes(
+                    2000000,
+                ),
+                FileCount(
+                    3,
+                ),
+                ScanAgeSecs(
+                    5000,
+                ),
+            ],
+            stale: false,
+        },
+        Recommendation {
+            rule_id: "duplicate_files",
+            volume_id: VolumeId(
+                1,
+            ),
+            title: "Duplicate files",
+            path: "Users\\Alice\\x.iso",
+            related_paths: [
+                "Users\\Alice\\y.iso",
+            ],
+            duplicate_hash: Some(
+                "bbb",
+            ),
+            reclaimable_bytes: 9000,
+            confidence: 0.95,
+            risk: 0.15,
+            score: 7267.5,
+            evidence: [
+                SizeBytes(
+                    9000,
+                ),
+                Hash(
+                    "bbb",
+                ),
+                CopyCount(
+                    2,
+                ),
+                Aliases(
+                    0,
+                ),
+                Keeper(
+                    "Users\\Alice\\x.iso",
+                ),
+                ScanAgeSecs(
+                    5000,
+                ),
+            ],
+            stale: false,
+        },
+        Recommendation {
+            rule_id: "duplicate_files",
+            volume_id: VolumeId(
+                1,
+            ),
+            title: "Duplicate files",
+            path: "Users\\Alice\\copy\\a.bin",
+            related_paths: [
+                "Users\\Alice\\a.bin",
+                "Users\\Alice\\links\\a.lnk.bin",
+                "Users\\Alice\\old\\a.bin",
+            ],
+            duplicate_hash: Some(
+                "aaa",
+            ),
+            reclaimable_bytes: 8000,
+            confidence: 0.95,
+            risk: 0.15,
+            score: 6460.0,
+            evidence: [
+                SizeBytes(
+                    4000,
+                ),
+                Hash(
+                    "aaa",
+                ),
+                CopyCount(
+                    3,
+                ),
+                Aliases(
+                    1,
+                ),
+                Keeper(
+                    "Users\\Alice\\copy\\a.bin",
+                ),
+                ScanAgeSecs(
+                    5000,
+                ),
+            ],
+            stale: false,
+        },
+        Recommendation {
+            rule_id: "duplicate_files",
+            volume_id: VolumeId(
+                1,
+            ),
+            title: "Duplicate files",
+            path: "Users\\Alice\\z.dll",
+            related_paths: [
+                "Users\\Alice\\Windows\\z.dll",
+            ],
+            duplicate_hash: Some(
+                "ccc",
+            ),
+            reclaimable_bytes: 700,
+            confidence: 0.95,
+            risk: 0.15,
+            score: 565.25,
+            evidence: [
+                SizeBytes(
+                    700,
+                ),
+                Hash(
+                    "ccc",
+                ),
+                CopyCount(
+                    2,
+                ),
+                Aliases(
+                    0,
+                ),
+                Keeper(
+                    "Users\\Alice\\z.dll",
+                ),
+                ScanAgeSecs(
+                    5000,
+                ),
+            ],
+            stale: false,
+        },
+    ],
+}
+== plan Leave
+DuplicatePlan {
+    volume_id: VolumeId(
+        1,
+    ),
+    root_id: 1,
+    root_scope: "Users/Alice",
+    mount_point: "C:\\Volumes\\One",
+    index_generation: 9,
+    status: Ready,
+    groups: [
+        DuplicateActionGroup {
+            hash: "bbb",
+            size: 9000,
+            keeper: Some(
+                "C:\\Volumes\\One\\Users\\Alice\\x.iso",
+            ),
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\y.iso",
+                    ],
+                    reason: Policy,
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "aaa",
+            size: 4000,
+            keeper: Some(
+                "C:\\Volumes\\One\\Users\\Alice\\copy\\a.bin",
+            ),
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\a.bin",
+                        "C:\\Volumes\\One\\Users\\Alice\\links\\a.lnk.bin",
+                    ],
+                    reason: Policy,
+                },
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\old\\a.bin",
+                    ],
+                    reason: Policy,
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "ggg",
+            size: 800,
+            keeper: None,
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\p2.bin",
+                        "C:\\Volumes\\One\\Users\\Alice\\Protected\\p1.bin",
+                    ],
+                    reason: Protected,
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "ccc",
+            size: 700,
+            keeper: Some(
+                "C:\\Volumes\\One\\Users\\Alice\\z.dll",
+            ),
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\Windows\\z.dll",
+                    ],
+                    reason: Policy,
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "ddd",
+            size: 300,
+            keeper: None,
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\q.bin",
+                        "D:\\Elsewhere\\q.bin",
+                    ],
+                    reason: UnverifiedPath,
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "eee",
+            size: 50,
+            keeper: None,
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\solo.bin",
+                    ],
+                    reason: InvalidGroup,
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "fff",
+            size: 0,
+            keeper: None,
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\e1",
+                        "C:\\Volumes\\One\\Users\\Alice\\e2",
+                    ],
+                    reason: InvalidGroup,
+                },
+            ],
+        },
+    ],
+}
+== plan Delete
+DuplicatePlan {
+    volume_id: VolumeId(
+        1,
+    ),
+    root_id: 1,
+    root_scope: "Users/Alice",
+    mount_point: "C:\\Volumes\\One",
+    index_generation: 9,
+    status: Ready,
+    groups: [
+        DuplicateActionGroup {
+            hash: "bbb",
+            size: 9000,
+            keeper: Some(
+                "C:\\Volumes\\One\\Users\\Alice\\x.iso",
+            ),
+            actions: [
+                Delete {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\y.iso",
+                    ],
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "aaa",
+            size: 4000,
+            keeper: Some(
+                "C:\\Volumes\\One\\Users\\Alice\\copy\\a.bin",
+            ),
+            actions: [
+                Delete {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\a.bin",
+                        "C:\\Volumes\\One\\Users\\Alice\\links\\a.lnk.bin",
+                    ],
+                },
+                Delete {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\old\\a.bin",
+                    ],
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "ggg",
+            size: 800,
+            keeper: None,
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\p2.bin",
+                        "C:\\Volumes\\One\\Users\\Alice\\Protected\\p1.bin",
+                    ],
+                    reason: Protected,
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "ccc",
+            size: 700,
+            keeper: Some(
+                "C:\\Volumes\\One\\Users\\Alice\\z.dll",
+            ),
+            actions: [
+                Delete {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\Windows\\z.dll",
+                    ],
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "ddd",
+            size: 300,
+            keeper: None,
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\q.bin",
+                        "D:\\Elsewhere\\q.bin",
+                    ],
+                    reason: UnverifiedPath,
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "eee",
+            size: 50,
+            keeper: None,
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\solo.bin",
+                    ],
+                    reason: InvalidGroup,
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "fff",
+            size: 0,
+            keeper: None,
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\e1",
+                        "C:\\Volumes\\One\\Users\\Alice\\e2",
+                    ],
+                    reason: InvalidGroup,
+                },
+            ],
+        },
+    ],
+}
+== plan HardLink
+DuplicatePlan {
+    volume_id: VolumeId(
+        1,
+    ),
+    root_id: 1,
+    root_scope: "Users/Alice",
+    mount_point: "C:\\Volumes\\One",
+    index_generation: 9,
+    status: Ready,
+    groups: [
+        DuplicateActionGroup {
+            hash: "bbb",
+            size: 9000,
+            keeper: Some(
+                "C:\\Volumes\\One\\Users\\Alice\\x.iso",
+            ),
+            actions: [
+                HardLink {
+                    volume_id: VolumeId(
+                        1,
+                    ),
+                    target: "C:\\Volumes\\One\\Users\\Alice\\x.iso",
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\y.iso",
+                    ],
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "aaa",
+            size: 4000,
+            keeper: Some(
+                "C:\\Volumes\\One\\Users\\Alice\\copy\\a.bin",
+            ),
+            actions: [
+                HardLink {
+                    volume_id: VolumeId(
+                        1,
+                    ),
+                    target: "C:\\Volumes\\One\\Users\\Alice\\copy\\a.bin",
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\a.bin",
+                        "C:\\Volumes\\One\\Users\\Alice\\links\\a.lnk.bin",
+                    ],
+                },
+                HardLink {
+                    volume_id: VolumeId(
+                        1,
+                    ),
+                    target: "C:\\Volumes\\One\\Users\\Alice\\copy\\a.bin",
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\old\\a.bin",
+                    ],
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "ggg",
+            size: 800,
+            keeper: None,
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\p2.bin",
+                        "C:\\Volumes\\One\\Users\\Alice\\Protected\\p1.bin",
+                    ],
+                    reason: Protected,
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "ccc",
+            size: 700,
+            keeper: Some(
+                "C:\\Volumes\\One\\Users\\Alice\\z.dll",
+            ),
+            actions: [
+                HardLink {
+                    volume_id: VolumeId(
+                        1,
+                    ),
+                    target: "C:\\Volumes\\One\\Users\\Alice\\z.dll",
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\Windows\\z.dll",
+                    ],
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "ddd",
+            size: 300,
+            keeper: None,
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\q.bin",
+                        "D:\\Elsewhere\\q.bin",
+                    ],
+                    reason: UnverifiedPath,
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "eee",
+            size: 50,
+            keeper: None,
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\solo.bin",
+                    ],
+                    reason: InvalidGroup,
+                },
+            ],
+        },
+        DuplicateActionGroup {
+            hash: "fff",
+            size: 0,
+            keeper: None,
+            actions: [
+                Leave {
+                    paths: [
+                        "C:\\Volumes\\One\\Users\\Alice\\e1",
+                        "C:\\Volumes\\One\\Users\\Alice\\e2",
+                    ],
+                    reason: InvalidGroup,
+                },
+            ],
+        },
+    ],
+}
+== offline
+DuplicatePlan {
+    volume_id: VolumeId(
+        1,
+    ),
+    root_id: 1,
+    root_scope: "Users/Alice",
+    mount_point: "C:\\Volumes\\One",
+    index_generation: 9,
+    status: Skipped(
+        Offline,
+    ),
+    groups: [],
+}
+== read_only
+DuplicatePlan {
+    volume_id: VolumeId(
+        1,
+    ),
+    root_id: 1,
+    root_scope: "Users/Alice",
+    mount_point: "C:\\Volumes\\One",
+    index_generation: 9,
+    status: Skipped(
+        ReadOnly,
+    ),
+    groups: [],
+}
+== mismatch
+DuplicatePlan {
+    volume_id: VolumeId(
+        1,
+    ),
+    root_id: 2,
+    root_scope: "",
+    mount_point: "C:\\Volumes\\One",
+    index_generation: 9,
+    status: RootVolumeMismatch,
+    groups: [],
+}
+== protection
+rel File "windows" -> Protected
+rel File "Windows/System32/x.dll" -> Protected
+rel File "Program Files/App/a.exe" -> Protected
+rel File "Users/Alice/a.txt" -> Safe
+rel File "Users" -> Safe
+rel File "Data/Keep/f" -> Protected
+rel File "Data" -> Safe
+rel File "usr/lib/x" -> Protected
+rel File "var" -> Protected
+rel File "" -> Safe
+rel File "../escape" -> Unverified
+rel File "a/../b" -> Unverified
+abs File "E:\\Backups\\x" -> Protected
+abs File "E:\\Backups" -> Protected
+abs File "E:\\" -> Safe
+abs File "e:/backups/y" -> Protected
+abs File "F:\\z" -> Safe
+abs File "relative\\p" -> Unverified
+abs File "\\\\srv\\share\\f" -> Safe
+rel Directory "windows" -> Protected
+rel Directory "Windows/System32/x.dll" -> Protected
+rel Directory "Program Files/App/a.exe" -> Protected
+rel Directory "Users/Alice/a.txt" -> Safe
+rel Directory "Users" -> Safe
+rel Directory "Data/Keep/f" -> Protected
+rel Directory "Data" -> Protected
+rel Directory "usr/lib/x" -> Protected
+rel Directory "var" -> Protected
+rel Directory "" -> Protected
+rel Directory "../escape" -> Unverified
+rel Directory "a/../b" -> Unverified
+abs Directory "E:\\Backups\\x" -> Protected
+abs Directory "E:\\Backups" -> Protected
+abs Directory "E:\\" -> Protected
+abs Directory "e:/backups/y" -> Protected
+abs Directory "F:\\z" -> Safe
+abs Directory "relative\\p" -> Unverified
+abs Directory "\\\\srv\\share\\f" -> Safe

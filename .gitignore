@@ -1,0 +1,60 @@
+
+# ==========================================
+# ELORA — Git Ignore
+# ==========================================
+
+# Rust build artifacts
+**/target/
+**/*.rs.bk
+
+# Node.js dependencies
+**/node_modules/
+
+# Frontend build output
+**/dist/
+**/.vite/
+**/.turbo/
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Local databases and temporary data
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.tmp
+*.temp
+
+# Operating system files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# IDE and editor files
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+
+# Rust / Tauri temporary files
+**/tauri-build/
+**/wix/
+**/*.pdb
+
+# Test and coverage output
+**/coverage/
+**/.nyc_output/
+
+# Temporary archives
+*.zip
+*.7z
+*.rar

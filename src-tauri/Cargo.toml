@@ -1,0 +1,21 @@
+[package]
+name = "elora"
+version = "0.1.0"
+description = "Elora desktop application"
+authors = ["Elora"]
+edition = "2024"
+
+[lib]
+name = "elora_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+elora-core = { path = "../../phase-c/crates/elora-core" }
+elora-engine = { path = "../../phase-c/crates/elora-engine" }
+elora-cleanup = { path = "../../phase-c/crates/elora-cleanup" }
